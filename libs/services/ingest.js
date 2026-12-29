@@ -1,0 +1,270 @@
+const fp = require('fastify-plugin');
+const { parseUserAgent, normalizeIp } = require('../utils/client-info');
+const { shortHash } = require('../core/store');
+const { scopedId } = require('../core/registry');
+const { MINUTE, HOUR, DAY, isValidId, text, num, int, clamp, httpError, safeJson, normalizeRoute, Lru } = require('../utils/common');
+
+const TYPES = new Set(['track', 'error', 'client_api', 'perf', 'presence']);
+const ERROR_TYPES = new Set(['js', 'promise', 'react', 'resource', 'api']);
+const RESERVED = ['screenWidth', 'screenHeight', 'language', 'referrer', 'utmSource', 'utmMedium', 'utmCampaign', 'label', 'bizId'];
+
+const isObject = value => !!value && typeof value === 'object' && !Array.isArray(value);
+const str = (value, max) => (typeof value === 'string' ? text(value, max) : null);
+
+module.exports = fp(async (fastify, options) => {
+  const { runtime, registry } = fastify[options.name];
+  const sessionOf = (scope, id) => (scope ? scopedId(scope.id, id) : id);
+  const seen = new Lru(50000);
+  const limits = Object.assign({ ip: 3000, session: 600, app: 60000 }, options.rateLimit);
+  let currentSlot = 0;
+  let counters = new Map();
+
+  // 每分钟事件数限流
+  const allow = (key, cost, max) => {
+    const used = (counters.get(key) || 0) + cost;
+    if (used > max) return false;
+    if (counters.size > 100000) return false;
+    counters.set(key, used);
+    return true;
+  };
+
+  let day = 0;
+  let cardinals = {};
+  const boundedIn = (scope, group, value, max) => {
+    if (!value) return value;
+    const key = `${scope}:${group}`;
+    const set = cardinals[key] || (cardinals[key] = new Set());
+    if (set.has(value)) return value;
+    if (set.size >= max) return 'other';
+    set.add(value);
+    return value;
+  };
+
+  const known = (value, fallback, list) => (typeof value === 'string' && (value === fallback || (list || []).includes(value)) ? value : fallback);
+
+  const scalars = (input, skip = []) => {
+    const result = {};
+    if (!isObject(input)) return result;
+    let total = 0;
+    for (const key of Object.keys(input)) {
+      if (total >= 20) break;
+      const value = input[key];
+      const name = text(key, 64);
+      if (!name || skip.includes(key) || name === '__proto__') continue;
+      if (runtime.redactor.isSensitiveKey(name)) result[name] = value == null || value === '' ? null : '[REDACTED]';
+      else if (typeof value === 'string') result[name] = runtime.redactor.redactText(text(value, 256) || '');
+      else if (typeof value === 'number' && Number.isFinite(value)) result[name] = value;
+      else if (typeof value === 'boolean') result[name] = value;
+      else continue;
+      total++;
+    }
+    return result;
+  };
+
+  const url = (value, max = 1024) => {
+    const raw = str(value, max);
+    return raw ? text(runtime.redactor.redactUrl(raw), max) : null;
+  };
+  const clean = (value, max) => {
+    const raw = str(value, max);
+    return raw ? text(runtime.redactor.redactText(raw), max) : null;
+  };
+  const intIn = (value, min, max) => {
+    const n = int(value);
+    return n === null ? null : clamp(n, min, max);
+  };
+  const apiTemplate = raw => {
+    let host = '';
+    try {
+      if (/^https?:\/\//i.test(raw)) host = new URL(raw).origin;
+    } catch (e) {
+      return null;
+    }
+    return text(runtime.redactor.redactUrl(`${host}${normalizeRoute(raw) || ''}`), 300);
+  };
+
+  const ingest = async (input, { ip, ua, origin } = {}) => {
+    const batch = typeof input === 'string' ? safeJson(input) : input;
+    if (!isObject(batch) || !Array.isArray(batch.events)) throw httpError(400, '上报格式不正确');
+    if (!isValidId(batch.visitorId) || !isValidId(batch.sessionId)) throw httpError(400, 'visitorId 或 sessionId 不合法');
+    if (batch.events.length > 50) throw httpError(400, '单次最多上报 50 条事件');
+    const total = batch.events.length;
+    const config = runtime.config;
+    if (!config.enabled || !config.clientEnabled) return { accepted: 0, rejected: total, resetSession: false };
+
+    const now = Date.now();
+    ip = text(normalizeIp(ip), 64);
+    ua = str(ua, 512);
+    const scope = registry ? await registry.byClientKey(batch.clientKey, origin || '') : null;
+    const app = scope ? scope.id : known(batch.app, options.app, options.allowedApps);
+    const env = scope ? scope.env : known(batch.env, options.env, options.allowedEnvs);
+    const slot = Math.floor(now / MINUTE);
+    if (slot !== currentSlot) {
+      currentSlot = slot;
+      counters = new Map();
+    }
+    const bounded = (group, value, max) => boundedIn(app, group, value, max);
+    if (Math.floor(now / DAY) !== day) {
+      day = Math.floor(now / DAY);
+      cardinals = {};
+    }
+    const cost = Math.max(1, total);
+    const batchSession = sessionOf(scope, batch.sessionId);
+    if (!allow(`i:${ip}`, cost, limits.ip) || !allow(`s:${batchSession}`, cost, limits.session) || (!scope && !allow(`a:${app}`, cost, limits.app))) throw httpError(429, '上报过于频繁');
+    if (scope) registry.consume(scope, cost);
+    if (runtime.state.status === 'degraded') throw httpError(503, '审计存储暂不可用');
+
+    const device = parseUserAgent(ua);
+    if (device.bot) return { accepted: 0, rejected: total, resetSession: false };
+
+    const release = bounded('release', str(batch.release, 64) || options.release, 50);
+    const context = isObject(batch.context) ? batch.context : {};
+    const extra = scalars(context, RESERVED);
+    const screen = intIn(context.screenWidth, 0, 20000);
+    if (screen) Object.assign(extra, { screenWidth: screen, screenHeight: intIn(context.screenHeight, 0, 20000) });
+    if (str(context.language, 32)) extra.language = str(context.language, 32);
+    const hasExtra = Object.keys(extra).length > 0;
+    const utm = {};
+    ['utmSource', 'utmMedium', 'utmCampaign'].forEach(key => (utm[key] = bounded(key, clean(context[key], 100), 500)));
+    const firstSeenAt = int(batch.firstSeenAt);
+    const geo = { country: 'unknown', province: null, city: null };
+    const dev = { browser: device.browser, os: device.os, deviceType: device.deviceType };
+    const bizId = text(context.bizId, 128);
+    const ctx = Object.assign(
+      {
+        ip,
+        ua,
+        ...dev,
+        ...geo,
+        isp: null,
+        browserVersion: device.browserVersion,
+        osVersion: device.osVersion,
+        referrer: url(context.referrer),
+        label: str(context.label, 100),
+        bizId,
+        firstSeenAt: firstSeenAt && firstSeenAt > 1e12 ? Math.min(firstSeenAt, now) : now
+      },
+      utm
+    );
+
+    let accepted = 0;
+    let rejected = 0;
+    for (const event of batch.events) {
+      if (!isObject(event) || !TYPES.has(event.type) || !isValidId(event.eventId)) {
+        rejected++;
+        continue;
+      }
+      const sessionId = isValidId(event.sessionId) && event.sessionId !== batch.sessionId ? sessionOf(scope, event.sessionId) : batchSession;
+      const dedupe = scope ? `${app}:${event.eventId}` : event.eventId;
+      if (event.type === 'presence') {
+        runtime.touch(sessionId, batch.visitorId);
+        accepted++;
+        continue;
+      }
+      if (seen.has(dedupe)) {
+        accepted++;
+        continue;
+      }
+      const data = isObject(event.payload) ? event.payload : {};
+      let name = str(event.name, 200);
+      if (!name && event.type !== 'client_api') {
+        rejected++;
+        continue;
+      }
+      let occurredAt = int(event.occurredAt);
+      // 允许离线补报 24 小时内的事件，偏差过大按接收时间
+      if (!occurredAt || occurredAt > now + MINUTE || occurredAt < now - DAY) occurredAt = now;
+      occurredAt = Math.min(occurredAt, now);
+      const pageUrl = url(event.pageUrl);
+      const rawRoute = str(event.route, 200) || pageUrl;
+      const route = bounded('route', rawRoute ? text(runtime.redactor.redactUrl(normalizeRoute(rawRoute) || '/'), 200) : null, 1000) || '/';
+      let level = 'info';
+      let errorType = null;
+      let message = null;
+      let payload;
+      let metric = null;
+
+      if (event.type === 'error') {
+        level = 'error';
+        errorType = ERROR_TYPES.has(data.errorType) ? data.errorType : 'js';
+        message = clean(data.message, 1000);
+        name = bounded('error', clean(name, 100), 500);
+        payload = { errorType, message, stack: clean(data.stack, 8000), source: url(data.source, 500), lineno: intIn(data.lineno, 0, 1e9), colno: intIn(data.colno, 0, 1e9) };
+        metric = 'error';
+      } else if (event.type === 'client_api') {
+        const method = (str(data.method, 10) || 'GET').toUpperCase();
+        const target = apiTemplate(str(data.url, 1024) || '');
+        const statusCode = intIn(data.statusCode, 0, 999) || 0;
+        const error = clean(data.error, 200);
+        name = bounded('name', `${method} ${target || 'unknown'}`, 1000);
+        payload = { method, url: target, statusCode, durationMs: intIn(data.durationMs, 0, HOUR), error };
+        message = error;
+        level = error || statusCode >= 500 ? 'error' : statusCode >= 400 ? 'warn' : 'info';
+      } else if (event.type === 'track' && name === 'pageleave') {
+        payload = { durationMs: intIn(num(data.durationMs, 0), 0, 30 * MINUTE) };
+      } else if (event.type === 'track' && name === 'pageview') {
+        payload = scalars(data);
+        metric = 'pv';
+      } else {
+        payload = scalars(data);
+        name = bounded('name', clean(name, 100), 1000);
+      }
+      if (hasExtra) payload.context = extra;
+
+      const row = {
+        // 由 eventId 派生，跨实例重试也幂等
+        id: occurredAt.toString(16).padStart(12, '0') + shortHash(dedupe) + event.eventId.slice(-4),
+        eventId: event.eventId,
+        occurredAt,
+        receivedAt: now,
+        app,
+        env,
+        release,
+        instanceId: options.instanceId,
+        traceId: isValidId(event.traceId) ? event.traceId : null,
+        sessionId,
+        visitorId: batch.visitorId,
+        bizId,
+        type: event.type,
+        name,
+        level,
+        errorType,
+        message,
+        pageUrl,
+        route,
+        referrer: url(event.referrer),
+        payload,
+        ...dev,
+        ...geo,
+        ...utm,
+        _session: Object.assign({}, ctx),
+        _size: JSON.stringify(payload).length
+      };
+      if (metric === 'error') runtime.countError(errorType, { app, env, time: occurredAt });
+      else if (metric) runtime.count(metric, { app, env, time: occurredAt });
+      if (metric === 'pv') runtime.count('pv_route', { app, env, time: occurredAt, dim: route });
+      seen.set(dedupe, 1);
+      if (runtime.addEvent(row, ip)) accepted++;
+      else rejected++;
+    }
+    return { accepted, rejected, resetSession: await runtime.isConflicted(batchSession) };
+  };
+
+  const clientConfig = async ({ clientKey, origin } = {}) => {
+    const result = Object.assign({ flushInterval: 5000, batchSize: 20, presenceInterval: MINUTE, sessionTimeout: 30 * MINUTE, configInterval: 5 * MINUTE }, options.clientConfig, {
+      enabled: !!(runtime.config.enabled && runtime.config.clientEnabled),
+      sampleRate: runtime.config.clientSampleRate
+    });
+    if (registry) {
+      try {
+        await registry.byClientKey(clientKey, origin || undefined);
+      } catch (err) {
+        if (err.statusCode === 503) throw err;
+        result.enabled = false;
+      }
+    }
+    return result;
+  };
+
+  fastify[options.name].services.ingest = { ingest, clientConfig };
+});
