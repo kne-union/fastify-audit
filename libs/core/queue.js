@@ -1,7 +1,7 @@
 const { sleep } = require('../utils/common');
 
-// 条目分两级；条目可附带重量部分 heavy。队列满时依次丢弃普通 body、异常 body、普通条目
-const TIERS = ['critical', 'normal'];
+// 条目可附带重量部分 heavy。队列满时依次丢弃普通 body、普通日志、异常 body、普通条目
+const TIERS = ['critical', 'normal', 'log'];
 const SHED_ORDER = ['normal', 'critical'];
 
 const createQueue = ({
@@ -21,7 +21,7 @@ const createQueue = ({
   onError
 }) => {
   const queues = Object.fromEntries(TIERS.map(t => [t, []]));
-  const stats = { bytes: 0, items: 0, written: 0, failed: 0, dropped: { critical: 0, normal: 0, body: 0, bodyCritical: 0 } };
+  const stats = { bytes: 0, items: 0, written: 0, failed: 0, dropped: { critical: 0, normal: 0, log: 0, body: 0, bodyCritical: 0 } };
   let failures = 0;
   let openedAt = 0;
   let running = null;
@@ -52,8 +52,19 @@ const createQueue = ({
     const entry = { item, bytes: base + heavy, heavy };
     const overflow = () => stats.bytes + entry.bytes > maxBytes;
     if (heavy && breakerOpen()) shed(tier, entry, 'breaker_open', false);
+    if (tier === 'log' && breakerOpen()) {
+      stats.dropped.log += 1;
+      return false;
+    }
     if (overflow()) {
       for (const victim of SHED_ORDER) {
+        if (victim === 'critical') {
+          while (overflow() && tier !== 'log' && queues.log.length) {
+            take('log');
+            stats.dropped.log += 1;
+          }
+          if (tier === 'log') break;
+        }
         for (const queued of queues[victim]) {
           if (!overflow()) break;
           shed(victim, queued, 'queue_full', true);
@@ -62,6 +73,11 @@ const createQueue = ({
       if (overflow()) shed(tier, entry, 'queue_full', false);
     }
     while (overflow() || stats.items + 1 > maxItems) {
+      if (tier !== 'log' && queues.log.length) {
+        take('log');
+        stats.dropped.log += 1;
+        continue;
+      }
       if (tier !== 'critical' || !queues.normal.length) {
         stats.dropped[tier] += 1;
         return false;

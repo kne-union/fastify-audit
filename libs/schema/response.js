@@ -42,9 +42,11 @@ module.exports = {
     Object.assign({}, stats('').properties, {
       envs: arr(s),
       previous: previous(''),
-      breakdown: obj({ deviceType: named, browser: named, os: named, region: named, source: named })
+      breakdown: obj({ deviceType: named, browser: named, os: named, region: named, source: named, language: named, systemLanguage: named }),
+      breakdownParts: any
     })
   ),
+  trafficDetail: obj({ dimension: s, name: s, sessions: n, value: n, parts: arr(obj({ key: s, items: named })) }),
   overview: obj(
     Object.assign({}, stats(API_NUMBERS).properties, {
       envs: arr(s),
@@ -52,11 +54,17 @@ module.exports = {
       outcomes: named,
       errorTypes: named,
       apis: obj({ errors: apiRank, slow: apiRank, calls: apiRank }),
+      topIssues: arr(obj({ id: s, title: s, errorType: s, count: n, status: s, regression: b, lastSeenAt: n })),
+      activeAlerts: arr(obj({ id: s, ruleId: s, title: s, severity: s, firedAt: n, value: n, summary: s })),
+      activeAlertCount: n,
       health
     })
   ),
   event,
   eventList: page(event),
+  log: record(segmented.log, {}, ['tokens']),
+  logList: page(record(segmented.log, {}, ['tokens'])),
+  logContext: obj({ current: record(segmented.log, {}, ['tokens']), before: arr(record(segmented.log, {}, ['tokens'])), after: arr(record(segmented.log, {}, ['tokens'])) }),
   api_call: apiCall,
   api_callList: page(apiCall),
   action,

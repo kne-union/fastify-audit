@@ -1,7 +1,7 @@
 {
   "name": "@kne/fastify-audit",
-  "version": "0.1.0",
-  "description": "Fastify 审计与可观测插件：浏览器打点、错误、接口调用、操作审计与流量统计",
+  "version": "0.1.1",
+  "description": "Fastify 审计与可观测插件：打点、错误聚合、Source Map、服务端日志、接口性能、告警、操作审计与流量统计",
   "main": "index.js",
   "scripts": {
     "test": "mocha test/*.test.js",
@@ -57,6 +57,7 @@
     "sqlite3": "^5.1.7"
   },
   "dependencies": {
+    "@jridgewell/trace-mapping": "^0.3.31",
     "bowser": "^2.15.1",
     "ip2region": "^4.0.1"
   },

@@ -2,13 +2,18 @@ const fp = require('fastify-plugin');
 const { decodeCursor, encodeCursor } = require('../core/store');
 const { segmented, fixed } = require('../schema/tables');
 const { parseRange, parseLimit } = require('../utils/query');
-const { MINUTE, DAY, gunzip, int, text, timeOfId, httpError } = require('../utils/common');
+const { HOUR, MINUTE, DAY, clamp, gunzip, int, text, timeOfId, httpError } = require('../utils/common');
 
+const { tokenize, LEVELS } = require('../utils/log');
+
+const LOG_FIELDS = 'app env traceId instanceId module release sessionId actorId'.split(' ');
+const TIMELINE = ['event', 'api_call', 'action'];
 const COMMON = 'app env actorId sessionId traceId bizId tenantId';
 const KINDS = {
-  event: { fields: `type name level errorType route visitorId ${COMMON}`.split(' '), keyword: ['name', 'message', 'route', 'pageUrl'] },
+  event: { fields: `type name level errorType route visitorId issueId release ${COMMON}`.split(' '), keyword: ['name', 'message', 'route', 'pageUrl'] },
   api_call: { fields: `route method outcome statusCode slow direction ${COMMON}`.split(' '), keyword: ['route', 'path', 'ip'] },
-  action: { fields: `action targetType targetId result ${COMMON}`.split(' '), keyword: ['action', 'targetType', 'targetId'], span: 7 * DAY }
+  action: { fields: `action targetType targetId result ${COMMON}`.split(' '), keyword: ['action', 'targetType', 'targetId'], span: 7 * DAY },
+  log: { fields: LOG_FIELDS, keyword: ['message', 'payload'], span: HOUR }
 };
 const SESSION_FILTERS = ['app', 'env', 'actorId', 'visitorId', 'sessionId', 'bizId', 'tenantId', 'ip'];
 const STORED = ['saved', 'truncated'];
@@ -53,6 +58,22 @@ module.exports = fp(async (fastify, options) => {
     scope(query.app);
     const spec = specOf(kind);
     const filters = Object.assign(parseRange(query, { span: spec.span }), { eq: pickFilters(query, spec.fields), keyword: text(query.keyword, 100), keywordFields: spec.keyword, extra: [] });
+    if (kind === 'log') {
+      const levels = text(query.level, 100);
+      if (levels)
+        filters.eq.level = levels
+          .split(',')
+          .map(l => l.trim())
+          .filter(l => LEVELS.includes(l));
+      if (filters.keyword && query.match === 'substring') {
+        if (filters.to - filters.from > HOUR + MINUTE) throw httpError(400, '子串匹配的时间范围不能超过 1 小时');
+      } else if (filters.keyword) {
+        const tokens = tokenize(filters.keyword, { max: 20 });
+        if (!tokens.length) throw httpError(400, '关键词中没有可检索的词');
+        filters.extra.push(store.matchTokens(tokens));
+        filters.keywordFields = [];
+      }
+    }
     if (kind === 'api_call') {
       if (filters.eq.method) filters.eq.method = filters.eq.method.toUpperCase();
       if (filters.eq.slow) filters.eq.slow = filters.eq.slow === 'true' || filters.eq.slow === '1';
@@ -72,6 +93,10 @@ module.exports = fp(async (fastify, options) => {
   const present = (kind, row) => {
     if (!row) return row;
     const { _segment, ...rest } = row;
+    if (kind === 'log') {
+      delete rest.tokens;
+      return rest;
+    }
     if (kind === 'session') {
       delete rest.lastActiveAt;
       delete rest.conflicted;
@@ -99,11 +124,14 @@ module.exports = fp(async (fastify, options) => {
     return { pageData, nextCursor: rows.length > limit ? encodeCursor(last[field], last.id) : null };
   };
 
-  const list = (kind, query = {}) =>
+  const viewLog = (request, app) => runtime.recordView(request, 'audit.viewLog', 'log', app || options.app);
+
+  const list = (kind, query = {}, request) =>
     limitQuery(async () => {
       const limit = parseLimit(query.limit);
       const filters = Object.assign(buildFilters(kind, query), { cursor: decodeCursor(query.cursor) });
       const rows = await store.list(kind, filters, limit + 1);
+      if (kind === 'log' && request) await viewLog(request, filters.eq.app);
       return page(
         rows.map(row => present(kind, row)),
         limit
@@ -118,7 +146,35 @@ module.exports = fp(async (fastify, options) => {
     if (!row) throw httpError(404, '记录不存在或已过期');
     return present(kind, row);
   };
-  const detail = (kind, id) => limitQuery(() => load(kind, id));
+  const detail = (kind, id, request) =>
+    limitQuery(async () => {
+      const row = await load(kind, id);
+      if (kind === 'log' && request) await viewLog(request, row.app);
+      return row;
+    });
+
+  // 同一实例前后的日志
+  const context = ({ id, size } = {}, request) =>
+    limitQuery(async () => {
+      const current = await load('log', id);
+      const n = clamp(int(size, 20) || 20, 1, 50);
+      const eq = current.instanceId ? { app: current.app, instanceId: current.instanceId } : { app: current.app };
+      const t = current.occurredAt;
+      const side = async after => {
+        let rows = [];
+        // 先查附近一小段，不够再放宽
+        for (const span of [5 * MINUTE, 2 * HOUR, DAY]) {
+          const filters = after ? { eq, from: t, to: t + span, asc: true, extra: [['("occurred_at" > ? OR "id" > ?)', t, current.id]] } : { eq, from: t - span, to: t + 1, cursor: { time: t, id: current.id } };
+          rows = (await store.list('log', filters, n)).map(row => present('log', row));
+          if (rows.length >= n) break;
+        }
+        return rows;
+      };
+      const before = (await side(false)).reverse();
+      const after = await side(true);
+      await viewLog(request, current.app);
+      return { current, before, after };
+    });
 
   const body = (id, request) =>
     limitQuery(async () => {
@@ -182,8 +238,11 @@ module.exports = fp(async (fastify, options) => {
   const timeline = ({ sessionId, cursor, limit, kind } = {}) =>
     limitQuery(async () => {
       const size = parseLimit(limit);
-      const kinds = kind ? [kind] : Object.keys(KINDS);
-      kinds.forEach(specOf);
+      const kinds = kind ? [kind] : TIMELINE;
+      kinds.forEach(k => {
+        specOf(k);
+        if (k === 'log') throw httpError(400, '不支持的记录类型');
+      });
       const decoded = decodeCursor(cursor);
       sessionId = required(sessionId, 'sessionId');
       const session = await store.findById('session', sessionId);
@@ -202,7 +261,7 @@ module.exports = fp(async (fastify, options) => {
       const truncated = rows.length > max;
       const data = rows.slice(0, max);
       await runtime.recordAction({ request, action: 'audit.export', targetType: kind, payload: { from: filters.from, to: filters.to, filters: filters.eq, keyword: filters.keyword, rows: data.length } });
-      const columns = Object.keys((segmented[kind] || fixed[kind]).columns);
+      const columns = Object.keys((segmented[kind] || fixed[kind]).columns).filter(c => c !== 'tokens');
       const line = row => columns.map(c => csvCell(/At$/.test(c) && row[c] ? new Date(row[c]).toISOString() : row[c])).join(',');
       return {
         filename: `audit-${kind}-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '')}.csv`,
@@ -212,5 +271,5 @@ module.exports = fp(async (fastify, options) => {
       };
     });
 
-  services.query = { list, detail, body, trace, sessionList, sessionDetail, timeline, exportCsv };
+  services.query = { list, detail, context, body, trace, sessionList, sessionDetail, timeline, exportCsv };
 });

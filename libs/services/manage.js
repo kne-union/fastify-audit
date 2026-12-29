@@ -1,5 +1,5 @@
 const fp = require('fastify-plugin');
-const { sanitize } = require('../core/config');
+const { sanitize, presentLimits } = require('../core/config');
 const { MINUTE, MB, createId, text, httpError } = require('../utils/common');
 
 module.exports = fp(async (fastify, options) => {
@@ -28,7 +28,7 @@ module.exports = fp(async (fastify, options) => {
     }
     return {
       config: runtime.config,
-      limits: runtime.limits,
+      limits: presentLimits(runtime.limits),
       capabilities: runtime.capabilities(),
       health: runtime.health(),
       storage: {
@@ -72,6 +72,7 @@ module.exports = fp(async (fastify, options) => {
     privacy: { remove },
     action: { record: input => runtime.recordAction(input) },
     error: { capture: (error, opts) => runtime.captureError(error, opts) },
+    log: { write: input => runtime.logs.write(input) },
     outbound: { track: (opts, fn) => runtime.trackOutbound(opts, fn) },
     system: {
       health: runtime.health,

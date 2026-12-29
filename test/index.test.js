@@ -120,6 +120,13 @@ describe('@kne/fastify-audit', function () {
       assert.equal(overview.envs.length, 1);
       assert.equal((await app.api(`/overview?env=${overview.envs[0]}`)).data.apiCalls, 2);
       assert.equal((await app.api('/overview?env=none')).data.apiCalls, 0);
+      await app.api('/setting/save', { ignoredRoutes: ['/api/fail'] });
+      const hidden = (await app.api('/overview')).data;
+      assert.equal(hidden.apiCalls, 1);
+      assert.equal(hidden.apiErrors, 0);
+      assert.equal(hidden.apis.errors.length, 0);
+      assert.equal((await app.api('/api-call/list')).data.pageData.length, 1);
+      await app.api('/setting/save', { ignoredRoutes: [] });
       assert.equal((await app.api('/api-call/list?outcome=failed')).data.pageData.length, 1);
       assert.equal((await app.api('/api-call/list?outcome=success')).data.pageData.length, 0);
     });
@@ -203,7 +210,7 @@ describe('@kne/fastify-audit', function () {
   describe('上报、身份与统计', () => {
     it('身份回填、去重与会话时间线', async () => {
       await setup();
-      const ctx = { visitorId: id(), sessionId: id(), context: { utmSource: 'g', actorId: 'fake', plan: 'pro' } };
+      const ctx = { visitorId: id(), sessionId: id(), context: { utmSource: 'g', actorId: 'fake', plan: 'pro', language: 'zh-CN', systemLanguage: 'zh-Hans-CN' } };
       const eventId = id();
       const res = await app.send([{ eventId, pageUrl: 'https://a.com/u/123?email=a%40b.com' }, { eventId }, { type: 'nope' }], ctx);
       assert.deepEqual(res.data, { accepted: 2, rejected: 1, resetSession: false });
@@ -238,6 +245,8 @@ describe('@kne/fastify-audit', function () {
       assert.equal(session.pvCount, 1);
       assert.equal(session.durationMs, 1200);
       assert.equal(session.utmSource, 'g');
+      assert.equal(session.language, 'zh-CN');
+      assert.equal(session.systemLanguage, 'zh-Hans-CN');
       assert.deepEqual(session.identities, [{ actorType: 'user', actorId: 'u1' }]);
       assert.equal((await app.api('/session/list?actorId=u1')).data.pageData.length, 1);
 
@@ -257,6 +266,29 @@ describe('@kne/fastify-audit', function () {
         2
       );
       assert.ok(traffic.breakdown.source.some(item => item.name === 'g'));
+      assert.ok(traffic.breakdown.language.some(item => item.name === 'zh-CN'));
+      assert.ok(traffic.breakdown.systemLanguage.some(item => item.name === 'zh-Hans-CN'));
+      const chrome = traffic.breakdown.browser.find(item => item.name === 'Chrome');
+      const detail = (await app.api('/analytics/traffic/detail?dimension=browser&name=Chrome')).data;
+      assert.equal(detail.value, chrome.value);
+      assert.equal(detail.sessions, traffic.sessions);
+      assert.deepEqual(
+        detail.parts.map(part => part.key),
+        traffic.breakdownParts.browser
+      );
+      assert.ok(detail.parts[0].items[0].name.startsWith('130'));
+      detail.parts.forEach(part =>
+        assert.equal(
+          part.items.reduce((s, item) => s + item.value, 0),
+          detail.value
+        )
+      );
+      for (const [dimension, keys] of Object.entries(traffic.breakdownParts)) {
+        const res = await app.api(`/analytics/traffic/detail?dimension=${dimension}`);
+        assert.equal(res.data.parts.length, keys.length);
+        assert.equal(res.data.value, (traffic.breakdown[dimension].find(item => item.name === null) || { value: 0 }).value);
+      }
+      assert.equal((await app.api('/analytics/traffic/detail?dimension=constructor')).statusCode, 400);
       assert.equal(traffic.previous.uv, 0);
       assert.equal(
         traffic.trend.reduce((s, p) => s + p.sessions, 0),
@@ -301,10 +333,11 @@ describe('@kne/fastify-audit', function () {
       const res = (await app.api('/setting/save', { apiSampleRate: 0.9, clientEnabled: false, retentionDays: { event: 10 }, excludeRoutes: ['/api/orders'] })).data;
       assert.equal(res.config.apiSampleRate, 0.5);
       assert.equal(res.config.retentionDays.event, 10);
-      assert.equal(res.limits.retentionDays.event, 30);
+      assert.equal(res.limits.retentionDays.event, 60);
+      assert.equal((await app.api('/setting/save', { retentionDays: { event: 90 } })).data.config.retentionDays.event, 60);
       assert.equal((await app.api('/client-config')).data.enabled, false);
       await app.flush();
-      assert.equal((await app.api('/action/list?action=audit.updateSetting')).data.pageData.length, 1);
+      assert.equal((await app.api('/action/list?action=audit.updateSetting')).data.pageData.length, 2);
     });
 
     it('导出转义公式', async () => {

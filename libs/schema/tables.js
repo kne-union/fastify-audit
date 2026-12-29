@@ -23,8 +23,16 @@ const utm = 'utmSource utmMedium utmCampaign';
 const segmented = {
   event: {
     code: 'e',
-    columns: merge(common, cols({ s: `visitorId type name level errorType message pageUrl route referrer ${device} ${utm}`, j: 'payload' })),
-    indexes: ['occurredAt', 'sessionId', 'traceId', 'actorId', 'visitorId', 'bizId', 'name']
+    columns: merge(common, cols({ s: `visitorId type name level errorType message pageUrl route referrer ${device} ${utm} issueId`, j: 'payload' })),
+    indexes: ['occurredAt', 'sessionId', 'traceId', 'actorId', 'visitorId', 'bizId', 'name', 'issueId'],
+    // 后续版本新增的列，启动时补到已有分段上
+    added: ['issueId']
+  },
+  log: {
+    code: 'l',
+    columns: cols({ s: 'app env release instanceId level module message traceId sessionId actorId route tokens', n: 'occurredAt receivedAt', b: 'truncated', j: 'payload' }),
+    indexes: ['occurredAt', 'traceId', 'sessionId', 'actorId', 'instanceId'],
+    fullText: true
   },
   api_call: {
     code: 'c',
@@ -46,12 +54,13 @@ const fixed = {
   },
   session: {
     columns: cols({
-      s: `sessionId visitorId app env release actorType actorId tenantId bizId label entryRoute exitRoute referrer ${utm} ip ua ${device} browserVersion osVersion isp`,
+      s: `sessionId visitorId app env release actorType actorId tenantId bizId label entryRoute exitRoute referrer ${utm} ip ua ${device} browserVersion osVersion isp language systemLanguage`,
       n: 'startedAt lastSeenAt lastActiveAt firstSeenAt pvCount durationMs',
       b: 'conflicted',
       j: 'identities'
     }),
-    indexes: ['startedAt', 'lastSeenAt', 'visitorId', 'actorId', 'bizId']
+    indexes: ['startedAt', 'lastSeenAt', 'visitorId', 'actorId', 'bizId'],
+    added: ['language', 'systemLanguage']
   },
   rollup: {
     columns: cols({ s: 'app env metric dim', n: 'bucket value' }),
@@ -88,6 +97,45 @@ const fixed = {
   segment_usage: {
     columns: cols({ s: 'segmentId app', n: 'bytes' }),
     indexes: ['segmentId']
+  },
+  rollup_minute: {
+    columns: cols({ s: 'app env metric dim', n: 'bucket value' }),
+    indexes: ['metric', 'bucket']
+  },
+  // 接口性能：每个路由每个时间桶一行，hN 为耗时直方图
+  api_stat: {
+    columns: cols({ s: 'app env grain direction dim', n: 'bucket calls errors serverErrors slow ms h0 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15' }),
+    indexes: ['bucket', 'dim']
+  },
+  issue: {
+    columns: cols({
+      s: 'app env fingerprint rawFingerprint title name message errorType culprit status firstRelease lastRelease resolvedRelease',
+      n: 'count firstSeenAt lastSeenAt resolvedAt regressedAt',
+      b: 'regression'
+    }),
+    indexes: ['lastSeenAt', 'firstSeenAt', 'rawFingerprint', 'regressedAt']
+  },
+  sourcemap: {
+    columns: cols({ s: 'app release file debugId objectId', n: 'bytes createdAt lastUsedAt' }),
+    indexes: ['lastUsedAt', 'debugId', 'release']
+  },
+  script: {
+    columns: cols({ s: 'app release file', n: 'count lastSeenAt' }),
+    indexes: ['lastSeenAt']
+  },
+  alert_rule: {
+    columns: cols({
+      s: 'app env name type target severity operator state',
+      n: 'windowMinutes minSamples forTimes silenceMinutes breaches createdAt updatedAt lastEvaluatedAt',
+      f: 'threshold lastValue',
+      b: 'notifyRecovery enabled',
+      j: 'channels'
+    }),
+    indexes: ['app']
+  },
+  alert: {
+    columns: cols({ s: 'ruleId app env title type target severity status summary', n: 'firedAt resolvedAt notifiedAt', f: 'value threshold', j: 'notifications' }),
+    indexes: ['firedAt', 'ruleId', 'status']
   },
   job: {
     columns: cols({ s: 'type status', n: 'createdAt', j: 'params' }),

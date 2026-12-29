@@ -1,19 +1,40 @@
 const fp = require('fastify-plugin');
 const { tbl } = require('../core/store');
 const { parseRange } = require('../utils/query');
-const { MINUTE, HOUR, DAY, text } = require('../utils/common');
+const { MINUTE, HOUR, DAY, text, matchRoute, httpError } = require('../utils/common');
 
 const METRICS = { pv: 'pv', api: 'apiCalls', api_error: 'apiErrors', error: 'errors', api_route_slow: 'apiSlow', api_route_ms: 'apiMs' };
 const ROUTE_METRICS = { api_route: 'calls', api_route_error: 'errors', api_route_slow: 'slow', api_route_ms: 'ms' };
+const ROUTE_TOTALS = { api_route: 'apiCalls', api_route_error: 'apiErrors', api_route_slow: 'apiSlow', api_route_ms: 'apiMs' };
+const routePath = dim => {
+  const index = String(dim || '').indexOf(' ');
+  return index > 0 ? dim.slice(index + 1) : dim;
+};
 const RANK_LIMIT = 10;
 const BREAKDOWN_LIMIT = 8;
+const PART_LIMIT = 20;
 // 键为返回字段，值为会话表表达式
 const BREAKDOWN = {
   deviceType: '"device_type"',
   browser: '"browser"',
   os: '"os"',
   region: `COALESCE(NULLIF("province", ''), "country")`,
-  source: '"utm_source"'
+  source: '"utm_source"',
+  language: '"language"',
+  systemLanguage: '"system_language"'
+};
+// 各维度的下一级；设备与语言没有下一级
+const PARTS = {
+  browserVersion: '"browser_version"',
+  osVersion: '"os_version"',
+  city: '"city"',
+  utmCampaign: '"utm_campaign"'
+};
+const BREAKDOWN_PARTS = {
+  browser: ['browserVersion'],
+  os: ['osVersion'],
+  region: ['city'],
+  source: ['utmCampaign']
 };
 
 const average = (ms, calls) => (calls > 0 ? Math.round(ms / calls) : null);
@@ -29,7 +50,7 @@ module.exports = fp(async (fastify, options) => {
   const offset = Math.round(options.timezoneOffset * HOUR);
 
   const collect = async (query, withApi) => {
-    const { from, to } = parseRange(query, { max: Math.max(90 * DAY, runtime.limits.retentionDays.rollup * DAY) });
+    const { from, to } = parseRange(query, { max: Math.max(90 * DAY, runtime.limits.retentionCeiling.rollup * DAY) });
     const app = text(query.app, 128);
     const env = text(query.env, 128);
     const span = to - from;
@@ -88,6 +109,13 @@ module.exports = fp(async (fastify, options) => {
             .join(',')}) AND ${range} GROUP BY "dim"`,
           [start, to]
         );
+        if ((runtime.config.ignoredRoutes || []).length) {
+          const routeSql = Object.keys(ROUTE_METRICS)
+            .map(m => `'${m}'`)
+            .join(',');
+          result.routeBuckets = await q(`SELECT "metric", "dim", "bucket", SUM("value") AS "total" FROM ${rollup} WHERE "metric" IN (${routeSql}) AND ${range} GROUP BY "metric", "dim", "bucket"`, [start, to]);
+          if (comparable) result.beforeRouteBuckets = await q(`SELECT "metric", "dim", SUM("value") AS "total" FROM ${rollup} WHERE "metric" IN (${routeSql}) AND ${range} GROUP BY "metric", "dim"`, [before.from, before.to]);
+        }
       } else {
         result.breakdown = {};
         for (const key of Object.keys(BREAKDOWN)) {
@@ -97,11 +125,23 @@ module.exports = fp(async (fastify, options) => {
       return result;
     }, true);
 
+    const ignoredRoutes = withApi ? runtime.config.ignoredRoutes || [] : [];
+    const ignored = dim => ignoredRoutes.length > 0 && matchRoute(routePath(dim), ignoredRoutes);
+    const drop = (target, metric, value) => {
+      const key = ROUTE_TOTALS[metric];
+      if (key) target[key] = Math.max(0, (Number(target[key]) || 0) - Number(value));
+    };
     data.counts.forEach(row => {
       const key = METRICS[row.metric];
       totals[key] += Number(row.total);
       const point = points.get(align(Number(row.bucket)));
       if (point) point[key] += Number(row.total);
+    });
+    (data.routeBuckets || []).forEach(row => {
+      if (!ignored(row.dim)) return;
+      drop(totals, row.metric, row.total);
+      const point = points.get(align(Number(row.bucket)));
+      if (point) drop(point, row.metric, row.total);
     });
     data.series.forEach(row => {
       const point = points.get(Number(row.t));
@@ -113,6 +153,7 @@ module.exports = fp(async (fastify, options) => {
     if (comparable) {
       previous = empty();
       data.beforeCounts.forEach(row => (previous[METRICS[row.metric]] = Number(row.total)));
+      (data.beforeRouteBuckets || []).forEach(row => ignored(row.dim) && drop(previous, row.metric, row.total));
       const { uv, sessions, users } = data.beforeAll;
       previous = Object.assign({}, before, finish(Object.assign(previous, { uv: Number(uv), sessions: Number(sessions) })), { loginUsers: Number(users) });
     }
@@ -149,13 +190,17 @@ module.exports = fp(async (fastify, options) => {
       uvDetailLimited
     });
     const toNamed = list => list.map(row => ({ name: row.name || null, value: Number(row.total) }));
-    if (!withApi) return Object.assign(result, { breakdown: Object.fromEntries(Object.entries(data.breakdown).map(([key, list]) => [key, toNamed(list)])) });
+    if (!withApi) {
+      return Object.assign(result, { breakdown: Object.fromEntries(Object.entries(data.breakdown).map(([key, list]) => [key, toNamed(list)])), breakdownParts: BREAKDOWN_PARTS });
+    }
 
     const dimsOf = metric => toNamed(data.dims.filter(row => row.metric === metric).map(row => ({ name: row.dim, total: row.total })));
-    const routes = data.routes.map(row => {
-      const calls = Number(row.calls);
-      return { route: row.dim, calls, errors: Number(row.errors), slow: Number(row.slow), avgMs: average(Number(row.ms), calls) };
-    });
+    const routes = data.routes
+      .filter(row => !ignored(row.dim))
+      .map(row => {
+        const calls = Number(row.calls);
+        return { route: row.dim, calls, errors: Number(row.errors), slow: Number(row.slow), avgMs: average(Number(row.ms), calls) };
+      });
     return Object.assign(result, {
       outcomes: dimsOf('api_outcome'),
       errorTypes: dimsOf('error_type'),
@@ -163,8 +208,36 @@ module.exports = fp(async (fastify, options) => {
     });
   };
 
+  // 某一构成项的细分；未传 name 表示该维度无值的会话
+  const trafficDetail = async query => {
+    const dimension = text(query.dimension, 32);
+    if (!Object.prototype.hasOwnProperty.call(BREAKDOWN_PARTS, dimension)) throw httpError(400, 'dimension 无效');
+    const { from, to } = parseRange(query, { max: Math.max(90 * DAY, runtime.limits.retentionCeiling.rollup * DAY) });
+    const name = text(query.name, 200) || null;
+    const app = text(query.app, 128);
+    const env = text(query.env, 128);
+    const field = `NULLIF(${BREAKDOWN[dimension]}, '')`;
+    const scope = `"started_at" >= ? AND "started_at" < ? AND "visitor_id" IS NOT NULL${app ? ' AND "app" = ?' : ''}${env ? ' AND "env" = ?' : ''}`;
+    // 与流量统计使用相同的整点起点，保证两处数字一致
+    const args = [Math.floor(from / HOUR) * HOUR, to, app, env].filter(value => value !== null && value !== undefined && value !== '');
+    const session = tbl(store.tables.session);
+    const where = `${scope} AND ${name ? `${field} = ?` : `${field} IS NULL`}`;
+    const whereArgs = name ? [...args, name] : args;
+    return store.guarded(async opts => {
+      const [all] = await store.select(`SELECT COUNT(*) AS "total" FROM ${session} WHERE ${scope}`, args, opts);
+      const [own] = await store.select(`SELECT COUNT(*) AS "total" FROM ${session} WHERE ${where}`, whereArgs, opts);
+      const parts = [];
+      for (const key of BREAKDOWN_PARTS[dimension]) {
+        const rows = await store.select(`SELECT NULLIF(${PARTS[key]}, '') AS "name", COUNT(*) AS "total" FROM ${session} WHERE ${where} GROUP BY 1 ORDER BY COUNT(*) DESC LIMIT ${PART_LIMIT}`, whereArgs, opts);
+        parts.push({ key, items: rows.map(row => ({ name: row.name || null, value: Number(row.total) })) });
+      }
+      return { dimension, name, sessions: Number(all.total), value: Number(own.total), parts };
+    }, true);
+  };
+
   services.analytics = {
     traffic: (query = {}) => limitQuery(() => collect(query, false)),
+    trafficDetail: (query = {}) => limitQuery(() => trafficDetail(query)),
     overview: async (query = {}) => {
       if (runtime.state.status !== 'ready') {
         // 存储不可用时仍返回健康状态
@@ -191,10 +264,20 @@ module.exports = fp(async (fastify, options) => {
           errorTypes: [],
           apis: { errors: [], slow: [], calls: [] },
           uvDetailLimited: false,
+          topIssues: [],
+          activeAlerts: [],
+          activeAlertCount: 0,
           health: runtime.health()
         };
       }
-      return limitQuery(async () => Object.assign(await collect(query, true), { health: runtime.health() }));
+      return limitQuery(async () => {
+        const result = await collect(query, true);
+        const extra = await services.performance.summary(query, result).catch(err => {
+          runtime.warn(err, '读取排障摘要失败');
+          return { topIssues: [], activeAlerts: [], activeAlertCount: 0 };
+        });
+        return Object.assign(result, extra, { health: runtime.health() });
+      });
     }
   };
 });

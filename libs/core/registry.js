@@ -1,5 +1,5 @@
 const crypto = require('node:crypto');
-const { tbl } = require('./store');
+const { tbl, shortHash } = require('./store');
 const { MINUTE, MB, createId, text, int, clamp, httpError } = require('../utils/common');
 
 const APP_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
@@ -41,7 +41,45 @@ const createRegistry = runtime => {
     lastRefresh = Date.now();
   };
   let lastRefresh = 0;
-  runtime.useRegistry({ refresh, quota: app => (apps.has(app) ? apps.get(app).quotaMB * MB : Infinity) });
+  // 宿主自身也登记为应用，页面沿用原来的上报方式，不必配置 clientKey
+  const ensureSelf = async () => {
+    const id = text(options.app, 64);
+    const existing = id && (await store.findById('application', id));
+    if (existing) {
+      // 先前只写了应用标识时，补上宿主给出的显示名
+      const title = text(options.title, 100);
+      if (title && existing.title === id && title !== id) {
+        await store.update('application', store.tables.application, { title }, '"id" = ?', [id]);
+      }
+      return;
+    }
+    if (!id) return;
+    const row = Object.assign(fields({ title: text(options.title, 100) || id }, true), { id, env: text(options.env, 32) || 'production', clientKey: random('pub_'), createdAt: Date.now() });
+    try {
+      await store.insert('application', store.tables.application, [row]);
+    } catch (err) {
+      // 多实例同时启动
+      if (!/unique|duplicate/i.test(err.message)) throw err;
+    }
+  };
+
+  // 宿主直接写库，没有远程心跳，由各实例随配置刷新登记自己
+  const reportSelf = async () => {
+    const { app, instanceId, release } = runtime.base;
+    if (!app || !instanceId) return;
+    const health = runtime.health();
+    const row = { id: shortHash(`${app}:${instanceId}`), app, instanceId: text(instanceId, 128), release: text(release, 64), lastSeenAt: Date.now(), health: Object.assign(health, { status: health.error ? 'degraded' : 'ready' }) };
+    await store.upsert('reporter', [row], ['release', 'lastSeenAt', 'health']);
+  };
+
+  runtime.useRegistry({
+    refresh: async () => {
+      await ensureSelf();
+      await reportSelf().catch(err => runtime.warn(err, '登记自身实例失败'));
+      await refresh();
+    },
+    quota: app => (apps.has(app) ? apps.get(app).quotaMB * MB : Infinity)
+  });
 
   // 其他实例新建的凭证，未命中时限频刷新
   const lookup = async (get, value) => {
@@ -64,7 +102,8 @@ const createRegistry = runtime => {
   };
 
   const byClientKey = async (clientKey, origin) => {
-    const app = await lookup(() => byClient, text(clientKey, 64));
+    // 未带标识的是宿主自己的页面
+    const app = clientKey ? await lookup(() => byClient, text(clientKey, 64)) : await lookup(() => apps, text(options.app, 64));
     if (!app) throw httpError(401, 'clientKey 无效');
     if (!app.enabled) throw httpError(403, '应用已停用');
     const allowed = app.allowedOrigins || [];
@@ -172,7 +211,8 @@ const createRegistry = runtime => {
     },
     async remove({ app } = {}) {
       const row = await load(app);
-      for (const kind of ['credential', 'reporter']) await store.remove(`DELETE FROM ${tbl(store.tables[kind])} WHERE "app" = ?`, [row.id]);
+      if (row.id === options.app) throw httpError(400, '不能删除中心自身应用');
+      for (const kind of ['credential', 'reporter', 'alert_rule', 'alert']) await store.remove(`DELETE FROM ${tbl(store.tables[kind])} WHERE "app" = ?`, [row.id]);
       await store.remove(`DELETE FROM ${tbl(store.tables.application)} WHERE "id" = ?`, [row.id]);
       await refresh();
     },

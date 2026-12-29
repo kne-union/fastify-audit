@@ -1,12 +1,17 @@
 ### 项目概述
 
-`@kne/fastify-audit` 是 Fastify 5 的审计与可观测插件，负责采集、存储和查询浏览器行为、前端错误、接口调用与操作审计，并提供 PV、UV 等基础流量统计。浏览器端配合 `@kne/audit-browser`，管理界面配合 `components-admin:Audit`。
+`@kne/fastify-audit` 是 Fastify 5 的审计与可观测插件，负责采集、存储和查询浏览器行为、前后端错误、接口调用、服务端日志与操作审计，并提供错误聚合、接口性能分析、告警和基础流量统计。浏览器端配合 `@kne/audit-browser`，管理界面配合 `components-admin:Audit`。
 
 ### 主要特性
 
 - 自动记录接口摘要与请求/响应 body，脱敏规则内置，无需逐个接口声明
 - `traceId` 串联前后端记录，身份只取自服务端鉴权结果，并回填到同一会话此前的前端事件
 - 声明式与编程式操作审计
+- 自动旁路采集 pino 日志，支持中文全文检索和上下文查看
+- 前端错误、5xx、任务错误与进程崩溃按指纹聚合为 Issue，跟踪解决状态与回归
+- 用 Source Map 还原前端堆栈，支持上传和从共享源拉取
+- 接口错误率与 P50 / P95 / P99，分钟级汇总
+- 可配置告警规则，通过邮件、Webhook 或自定义通道通知
 - 有界分级队列、批量写入与熔断；审计库不可用时不影响宿主启动和业务请求
 - 按时间分表整段删除，容量超限时自动淘汰旧数据；所有模型均为物理删除
 - 大体量 body 可写入 OSS / COS / S3 或本地目录
@@ -18,6 +23,7 @@
 
 - 按用户、会话或 `traceId` 排查线上问题
 - 留存关键业务操作记录
+- 跟踪线上错误并在异常时收到告警
 - 观察站点流量与接口错误情况
 
 ### 安装
@@ -31,7 +37,7 @@ npm install @kne/fastify-audit
 ```javascript
 const audit = require('@kne/fastify-audit');
 
-const fastify = require('fastify')({ trustProxy: true, genReqId: audit.genReqId });
+const fastify = require('fastify')({ logger: true, trustProxy: true, genReqId: audit.genReqId });
 // 在注册其他路由之前调用，覆盖全部路由
 audit.createCollector(fastify);
 
@@ -71,7 +77,7 @@ fastify.register(audit, {
 });
 ```
 
-采集、脱敏和操作审计的用法与内嵌模式一致。数据先在本地脱敏，再批量压缩上报；采样率等配置由中心下发。远程模式不注册 HTTP 路由，只提供 `action`、`error`、`outbound` 服务和 `system.health`、`system.flush`。
+采集、脱敏和操作审计的用法与内嵌模式一致。数据先在本地脱敏，再批量压缩上报；采样率等配置由中心下发。远程模式不注册 HTTP 路由，只提供 `action`、`error`、`log`、`outbound` 服务和 `system.health`、`system.flush`。
 
 浏览器端把 `@kne/audit-browser` 的上报地址指向中心，并传入 `clientKey`。其他语言的后端可以直接调用 `/server/ingest`，格式见 API。
 
@@ -80,7 +86,7 @@ fastify.register(audit, {
 ### 部署说明
 
 - 支持 PostgreSQL 与 SQLite。独立审计库需要 `@kne/fastify-sequelize` 4 及以上，并且只有放在独立数据库实例上才能真正隔离负载。
-- 未配置独立连接时数据写入业务库，使用更短的保留期和更小的容量，body 默认不采集，需要时设置 `allowSharedDb: true`。
+- 未配置独立连接时数据写入业务库，使用更短的保留期和更小的容量，body 和日志默认不采集，需要时设置 `allowSharedDb: true`。
 - 位于网关之后需开启 `trustProxy`，否则限流与地区解析使用的是网关 IP。
 - 跨域上报时，网关需放行 `x-audit-trace-id`、`x-audit-session-id`、`x-audit-biz-id` 请求头。
 - 内置离线 IP 库需要 Node 22.12 及以上，低版本下地区记为 `unknown`。

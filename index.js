@@ -2,7 +2,7 @@ const fp = require('fastify-plugin');
 const path = require('node:path');
 const os = require('node:os');
 const fs = require('node:fs');
-const { createCollector, genReqId } = require('./libs/core/collector');
+const { createCollector, createLogStream, genReqId } = require('./libs/core/collector');
 const { createStore } = require('./libs/core/store');
 const { createRuntime } = require('./libs/core/runtime');
 const { createReporter } = require('./libs/core/reporter');
@@ -93,7 +93,17 @@ const plugin = fp(
         rollupInterval: 10000,
         refreshInterval: 30000,
         shutdownTimeout: 3000,
-        handleSignals: false
+        handleSignals: false,
+        logs: {},
+        captureServerErrors: true,
+        captureCrash: true,
+        crashDir: null,
+        fingerprint: null,
+        issueDetailPerMinute: 20,
+        sourcemap: {},
+        alerting: {},
+        alertInterval: MINUTE,
+        notifiers: {}
       },
       rawOptions
     );
@@ -108,7 +118,15 @@ const plugin = fp(
     };
     const attach = (runtime, beforeStop) => {
       // 独立审计中心默认不采集自身接口
-      if (options.captureRequests ?? !options.center) collector.sink = runtime.sink;
+      let detach = null;
+      if (options.captureRequests ?? !options.center) {
+        collector.sink = runtime.sink;
+        if (options.logs !== false) {
+          detach = collector.attachLogs();
+          runtime.state.logAttached = !!detach;
+          if (detach) collector.logs = runtime.logs.tee;
+        }
+      }
       if (options.handleSignals) {
         process.once('SIGTERM', onSignal);
         process.once('SIGINT', onSignal);
@@ -117,6 +135,8 @@ const plugin = fp(
         process.removeListener('SIGTERM', onSignal);
         process.removeListener('SIGINT', onSignal);
         collector.sink = null;
+        collector.logs = null;
+        if (detach) detach();
         beforeStop && beforeStop();
         await runtime.stop();
       });
@@ -130,6 +150,7 @@ const plugin = fp(
         action: { record: input => runtime.recordAction(input) },
         error: { capture: (error, opts) => runtime.captureError(error, opts) },
         outbound: { track: (opts, fn) => runtime.trackOutbound(opts, fn) },
+        log: { write: input => runtime.logs.write(input) },
         system: { health: runtime.health, flush: runtime.flush }
       };
       await fastify.register(require('@kne/fastify-namespace'), {
@@ -213,6 +234,7 @@ const plugin = fp(
         runtime.state.status = 'degraded';
         runtime.state.error = err.message;
         runtime.warn(err, '审计库初始化失败，稍后重试');
+        if (runtime.alerts) runtime.alerts.reportDown(err).catch(() => {});
         retryTimer = setTimeout(init, Math.min(MINUTE, 2000 * 2 ** Math.min(attempts++, 5)));
         retryTimer.unref();
       }
@@ -231,5 +253,6 @@ const plugin = fp(
 
 module.exports = plugin;
 module.exports.createCollector = createCollector;
+module.exports.createLogStream = createLogStream;
 module.exports.genReqId = genReqId;
 module.exports.createConnectionConfig = createConnectionConfig;

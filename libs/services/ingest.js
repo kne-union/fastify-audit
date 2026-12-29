@@ -1,19 +1,22 @@
 const fp = require('fastify-plugin');
 const { parseUserAgent, normalizeIp } = require('../utils/client-info');
 const { shortHash } = require('../core/store');
+const { DEBUG_ID } = require('../core/sourcemaps');
+const { redactStack } = require('../utils/stack');
 const { scopedId } = require('../core/registry');
 const { MINUTE, HOUR, DAY, isValidId, text, num, int, clamp, httpError, safeJson, normalizeRoute, Lru } = require('../utils/common');
 
 const TYPES = new Set(['track', 'error', 'client_api', 'perf', 'presence']);
 const ERROR_TYPES = new Set(['js', 'promise', 'react', 'resource', 'api']);
-const RESERVED = ['screenWidth', 'screenHeight', 'language', 'referrer', 'utmSource', 'utmMedium', 'utmCampaign', 'label', 'bizId'];
+const RESERVED = ['screenWidth', 'screenHeight', 'language', 'systemLanguage', 'referrer', 'utmSource', 'utmMedium', 'utmCampaign', 'label', 'bizId'];
 
 const isObject = value => !!value && typeof value === 'object' && !Array.isArray(value);
 const str = (value, max) => (typeof value === 'string' ? text(value, max) : null);
 
 module.exports = fp(async (fastify, options) => {
   const { runtime, registry } = fastify[options.name];
-  const sessionOf = (scope, id) => (scope ? scopedId(scope.id, id) : id);
+  // 宿主接口记录的是原始会话 ID，自身页面不按应用散列，前后端才能关联
+  const sessionOf = (scope, id) => (scope && scope.id !== options.app ? scopedId(scope.id, id) : id);
   const seen = new Lru(50000);
   const limits = Object.assign({ ip: 3000, session: 600, app: 60000 }, options.rateLimit);
   let currentSlot = 0;
@@ -137,6 +140,8 @@ module.exports = fp(async (fastify, options) => {
         ...dev,
         ...geo,
         isp: null,
+        language: str(context.language, 32),
+        systemLanguage: str(context.systemLanguage, 32),
         browserVersion: device.browserVersion,
         osVersion: device.osVersion,
         referrer: url(context.referrer),
@@ -189,7 +194,22 @@ module.exports = fp(async (fastify, options) => {
         errorType = ERROR_TYPES.has(data.errorType) ? data.errorType : 'js';
         message = clean(data.message, 1000);
         name = bounded('error', clean(name, 100), 500);
-        payload = { errorType, message, stack: clean(data.stack, 8000), source: url(data.source, 500), lineno: intIn(data.lineno, 0, 1e9), colno: intIn(data.colno, 0, 1e9) };
+        payload = { errorType, message, stack: redactStack(runtime.redactor, str(data.stack, 8000)), source: url(data.source, 500), lineno: intIn(data.lineno, 0, 1e9), colno: intIn(data.colno, 0, 1e9) };
+        const fingerprint = clean(data.fingerprint, 200);
+        if (fingerprint) payload.fingerprint = fingerprint;
+        const componentStack = clean(data.componentStack, 4000);
+        if (componentStack) payload.componentStack = componentStack;
+        if (isObject(data.debugIds)) {
+          const ids = {};
+          Object.keys(data.debugIds)
+            .slice(0, 10)
+            .forEach(key => {
+              const script = str(key, 1000);
+              const id = data.debugIds[key];
+              if (script && /^https?:\/\//i.test(script) && typeof id === 'string' && DEBUG_ID.test(id)) ids[runtime.redactor.redactText(script.split(/[?#]/)[0])] = id.toLowerCase();
+            });
+          if (Object.keys(ids).length) payload.debugIds = ids;
+        }
         metric = 'error';
       } else if (event.type === 'client_api') {
         const method = (str(data.method, 10) || 'GET').toUpperCase();
@@ -242,6 +262,7 @@ module.exports = fp(async (fastify, options) => {
       };
       if (metric === 'error') runtime.countError(errorType, { app, env, time: occurredAt });
       else if (metric) runtime.count(metric, { app, env, time: occurredAt });
+      else if (event.type === 'track' || event.type === 'perf') runtime.stats.count('event', { app, env, time: occurredAt, dim: name });
       if (metric === 'pv') runtime.count('pv_route', { app, env, time: occurredAt, dim: route });
       seen.set(dedupe, 1);
       if (runtime.addEvent(row, ip)) accepted++;
