@@ -120,6 +120,42 @@ const createStore = ({ sequelize, tables, prefix, queryTimeout }) => {
     return { where: clauses.length ? `WHERE ${clauses.join(' AND ')}` : '', params };
   };
 
+  const columnsOf = kind =>
+    segmented[kind] && segmented[kind].fullText
+      ? META[kind]
+          .filter(m => m.field !== 'tokens')
+          .map(m => `"${m.column}"`)
+          .join(',')
+      : '*';
+
+  // ---------- 全文索引 ----------
+  let fts = !isPg;
+  const ftsName = id => tbl(`fts_${shortHash(id)}`);
+  const pgVector = `to_tsvector('simple', "tokens")`;
+  const createFullText = async id => {
+    if (isPg) return execute(`CREATE INDEX IF NOT EXISTS ${tbl(`ix_${shortHash(id)}_fts`)} ON ${tbl(id)} USING GIN (${pgVector})`);
+    if (!fts) return;
+    const name = ftsName(id);
+    await execute(`CREATE VIRTUAL TABLE IF NOT EXISTS ${name} USING fts5(tokens, content='${id}', tokenize="unicode61 tokenchars ''")`);
+    await execute(`CREATE TRIGGER IF NOT EXISTS ${tbl(`fts_${shortHash(id)}_i`)} AFTER INSERT ON ${tbl(id)} BEGIN INSERT INTO ${name}(rowid, tokens) VALUES (new.rowid, new.tokens); END`);
+    await execute(`CREATE TRIGGER IF NOT EXISTS ${tbl(`fts_${shortHash(id)}_d`)} AFTER DELETE ON ${tbl(id)} BEGIN INSERT INTO ${name}(${name}, rowid, tokens) VALUES ('delete', old.rowid, old.tokens); END`);
+  };
+  const detectFullText = async () => {
+    if (isPg) return;
+    try {
+      await execute(`CREATE VIRTUAL TABLE temp.kne_audit_fts_probe USING fts5(x)`);
+      await execute(`DROP TABLE temp.kne_audit_fts_probe`);
+    } catch (e) {
+      fts = false;
+    }
+  };
+  // 词元只含字母和数字；缺少 FTS5 时退化为匹配词元列
+  const matchTokens = tokens => {
+    if (isPg) return [`${pgVector} @@ to_tsquery('simple', ?)`, tokens.map(t => `'${t}'`).join(' & ')];
+    if (fts) return ['rowid IN (SELECT rowid FROM {fts} WHERE tokens MATCH ?)', tokens.map(t => `"${t}"`).join(' AND ')];
+    return [tokens.map(() => `(' ' || "tokens" || ' ') LIKE ?`).join(' AND '), ...tokens.map(t => `% ${t} %`)];
+  };
+
   const insert = async (kind, table, rows) => {
     if (!rows.length) return;
     const meta = META[kind];
@@ -160,6 +196,7 @@ const createStore = ({ sequelize, tables, prefix, queryTimeout }) => {
         for (const [i, field] of segmented[kind].indexes.entries()) {
           await execute(`CREATE INDEX IF NOT EXISTS ${tbl(`ix_${shortHash(id)}_${i}`)} ON ${tbl(id)} (${col(field)})`);
         }
+        if (segmented[kind].fullText) await createFullText(id);
       } catch (err) {
         // 多实例并发建表时 PostgreSQL 可能报重复
         if (!/already exists|duplicate key|pg_type_typname/i.test(err.message)) throw err;
@@ -172,10 +209,47 @@ const createStore = ({ sequelize, tables, prefix, queryTimeout }) => {
     return task;
   };
 
+  const columnNames = async table => (isPg ? await select(`SELECT attname AS name FROM pg_attribute WHERE attrelid = CAST(? AS regclass) AND attnum > 0`, [tbl(table)]) : await select(`PRAGMA table_info(${tbl(table)})`)).map(r => r.name);
+
+  // 升级前创建的固定表缺少新增列
+  const upgradeFixed = async () => {
+    for (const [kind, def] of Object.entries(fixed)) {
+      if (!def.added || !tables[kind]) continue;
+      try {
+        const present = await columnNames(tables[kind]);
+        for (const field of def.added) {
+          if (!present.includes(snake(field))) await execute(`ALTER TABLE ${tbl(tables[kind])} ADD COLUMN ${isPg ? 'IF NOT EXISTS ' : ''}${col(field)} ${SQL_TYPES[def.columns[field]]}`);
+        }
+      } catch (err) {
+        if (!/already exists|duplicate/i.test(err.message) && !isMissingTable(err)) throw err;
+      }
+    }
+  };
+
+  // 升级前创建的分段缺少新增列
+  const upgradeSegments = async () => {
+    await detectFullText();
+    for (const segment of segments) {
+      const def = segmented[segment.kind];
+      if (segment.droppedAt || !def || !def.added) continue;
+      try {
+        const present = await columnNames(segment.id);
+        for (const field of def.added) {
+          if (!present.includes(snake(field))) await execute(`ALTER TABLE ${tbl(segment.id)} ADD COLUMN ${isPg ? 'IF NOT EXISTS ' : ''}${col(field)} ${SQL_TYPES[def.columns[field]]}`);
+          const i = def.indexes.indexOf(field);
+          if (i >= 0) await execute(`CREATE INDEX IF NOT EXISTS ${tbl(`ix_${shortHash(segment.id)}_${i}`)} ON ${tbl(segment.id)} (${col(field)})`);
+        }
+      } catch (err) {
+        if (!/already exists|duplicate/i.test(err.message) && !isMissingTable(err)) throw err;
+      }
+    }
+  };
+
   const findSegments = (kind, from = 0, to = Infinity) => segments.filter(s => s.kind === kind && !s.droppedAt && s.endAt > from && s.startAt < to);
 
   const dropSegment = async (segment, reason) => {
     await execute(`DROP TABLE IF EXISTS ${tbl(segment.id)}`);
+    if (!isPg && fts && segmented[segment.kind] && segmented[segment.kind].fullText) await execute(`DROP TABLE IF EXISTS ${ftsName(segment.id)}`);
     if (tables.segment_usage) await remove(`DELETE FROM ${tbl(tables.segment_usage)} WHERE "segment_id" = ?`, [segment.id]);
     const droppedAt = Date.now();
     await update('segment', tables.segment, { droppedAt, dropReason: reason, bytes: 0 }, '"id" = ?', [segment.id]);
@@ -188,21 +262,23 @@ const createStore = ({ sequelize, tables, prefix, queryTimeout }) => {
   const list = async (kind, filters, limit) => {
     const timeField = filters.timeField || 'occurredAt';
     const { where, params } = buildWhere(kind, filters);
-    const order = `ORDER BY ${col(timeField)} DESC, "id" DESC LIMIT ${Math.floor(limit)}`;
+    const dir = filters.asc ? 'ASC' : 'DESC';
+    const sign = filters.asc ? -1 : 1;
+    const order = `ORDER BY ${col(timeField)} ${dir}, "id" ${dir} LIMIT ${Math.floor(limit)}`;
     return guarded(async opts => {
       if (fixed[kind]) {
         const rows = await select(`SELECT * FROM ${tbl(tables[kind])} ${where} ${order}`, params, opts);
         return rows.map(row => decode(kind, row));
       }
       const upper = filters.cursor ? Math.min(filters.to ?? Infinity, filters.cursor.time + 1) : (filters.to ?? Infinity);
-      const candidates = findSegments(kind, filters.from ?? 0, upper).sort((a, b) => b.endAt - a.endAt);
+      const candidates = findSegments(kind, filters.from ?? 0, upper).sort((a, b) => (filters.asc ? a.startAt - b.startAt : b.endAt - a.endAt));
       let rows = [];
       for (const segment of candidates) {
-        if (rows.length >= limit && segment.endAt <= rows[limit - 1][timeField]) break;
+        if (rows.length >= limit && (filters.asc ? segment.startAt > rows[limit - 1][timeField] : segment.endAt <= rows[limit - 1][timeField])) break;
         try {
-          const part = await select(`SELECT * FROM ${tbl(segment.id)} ${where} ${order}`, params, opts);
+          const part = await select(`SELECT ${columnsOf(kind)} FROM ${tbl(segment.id)} ${where.split('{fts}').join(tbl(`fts_${shortHash(segment.id)}`))} ${order}`, params, opts);
           rows = rows.concat(part.map(row => decode(kind, row)));
-          rows.sort((a, b) => b[timeField] - a[timeField] || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
+          rows.sort((a, b) => sign * (b[timeField] - a[timeField] || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0)));
           rows = rows.slice(0, limit);
         } catch (err) {
           if (isMissingTable(err)) {
@@ -241,7 +317,7 @@ const createStore = ({ sequelize, tables, prefix, queryTimeout }) => {
     }
     if (dbstat) {
       try {
-        const [row] = await select(`SELECT SUM(pgsize) AS bytes FROM dbstat WHERE name = ? OR name IN (SELECT name FROM sqlite_master WHERE tbl_name = ?)`, [table, table]);
+        const [row] = await select(`SELECT SUM(pgsize) AS bytes FROM dbstat WHERE name = ? OR name LIKE ? OR name IN (SELECT name FROM sqlite_master WHERE tbl_name = ?)`, [table, `fts_${shortHash(table)}_%`, table]);
         return Number(row && row.bytes) || 0;
       } catch (e) {
         dbstat = false;
@@ -254,13 +330,13 @@ const createStore = ({ sequelize, tables, prefix, queryTimeout }) => {
   const measureTable = (kind, table) =>
     measure(table, kind === 'api_body' ? `SELECT SUM(CASE WHEN "data" IS NULL THEN 64 ELSE "bytes" END) AS bytes FROM ${tbl(table)}` : `SELECT COUNT(*) * ${kind === 'rollup' ? 160 : 800} AS bytes FROM ${tbl(table)}`);
 
-  const incrementRollups = async rows => {
+  const incrementRollups = async (rows, kind = 'rollup') => {
     for (let i = 0; i < rows.length; i += 200) {
       const chunk = rows.slice(i, i + 200);
       const params = [];
       chunk.forEach(r => params.push(r.id, r.app, r.env, r.metric, r.dim, r.bucket, r.value));
       await sequelize.query(
-        `INSERT INTO ${tbl(tables.rollup)} ("id","app","env","metric","dim","bucket","value") VALUES ${chunk.map(() => '(?,?,?,?,?,?,?)').join(',')} ON CONFLICT ("id") DO UPDATE SET "value" = ${tbl(tables.rollup)}."value" + excluded."value"`,
+        `INSERT INTO ${tbl(tables[kind])} ("id","app","env","metric","dim","bucket","value") VALUES ${chunk.map(() => '(?,?,?,?,?,?,?)').join(',')} ON CONFLICT ("id") DO UPDATE SET "value" = ${tbl(tables[kind])}."value" + excluded."value"`,
         { replacements: params }
       );
     }
@@ -288,6 +364,38 @@ const createStore = ({ sequelize, tables, prefix, queryTimeout }) => {
     }
   };
 
+  // 累加写入，冲突时 fields 相加，refresh 覆盖
+  const accumulate = async (kind, rows, fields, refresh = []) => {
+    const meta = META[kind];
+    const table = tbl(tables[kind]);
+    const sets = [...fields.map(f => `${col(f)} = ${table}.${col(f)} + excluded.${col(f)}`), ...refresh.map(f => `${col(f)} = excluded.${col(f)}`)];
+    const sorted = rows.slice().sort((a, b) => (a.id < b.id ? -1 : 1));
+    for (let i = 0; i < sorted.length; i += 200) {
+      const chunk = sorted.slice(i, i + 200);
+      const params = [];
+      chunk.forEach(row => meta.forEach(m => params.push(encode(m.type, row[m.field]))));
+      await sequelize.query(`INSERT INTO ${table} (${meta.map(m => `"${m.column}"`).join(',')}) VALUES ${chunk.map(() => `(${meta.map(() => '?').join(',')})`).join(',')} ON CONFLICT ("id") DO UPDATE SET ${sets.join(', ')}`, {
+        replacements: params
+      });
+    }
+  };
+
+  // 跨分段聚合：build(unionSql) => sql
+  const aggregate = (kind, filters, fields, build) => {
+    const { where, params } = buildWhere(kind, filters);
+    const list = findSegments(kind, filters.from ?? 0, filters.to ?? Infinity);
+    if (!list.length) return Promise.resolve([]);
+    const args = [];
+    const union = list.map(s => {
+      args.push(...params);
+      return `SELECT ${fields} FROM ${tbl(s.id)} ${where.split('{fts}').join(ftsName(s.id))}`;
+    });
+    return guarded(opts => select(build(`(${union.join(' UNION ALL ')}) AS "u"`), args, opts), true).catch(err => {
+      if (isMissingTable(err)) return [];
+      throw err;
+    });
+  };
+
   return {
     isPg,
     tables,
@@ -308,6 +416,11 @@ const createStore = ({ sequelize, tables, prefix, queryTimeout }) => {
     dropSegment,
     measureTable,
     incrementRollups,
+    accumulate,
+    aggregate,
+    matchTokens,
+    upgradeFixed,
+    upgradeSegments,
     incrementUsage,
     isMissingTable,
     getSegments: () => segments,

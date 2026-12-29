@@ -64,6 +64,7 @@ module.exports = fp(async (fastify, options) => {
 
   route('GET', '/overview', '审计概览', 'view', 'overview', req => analytics.overview(req.query));
   route('GET', '/analytics/traffic', '流量分析', 'view', 'traffic', req => analytics.traffic(req.query));
+  route('GET', '/analytics/traffic/detail', '会话构成细分', 'view', 'trafficDetail', req => analytics.trafficDetail(req.query));
   [
     ['event', 'event', '事件'],
     ['api-call', 'api_call', '接口调用'],
@@ -82,6 +83,47 @@ module.exports = fp(async (fastify, options) => {
   route('POST', '/setting/save', '保存审计设置', 'manage', 'setting', req => setting.save(req.body, req));
   route('POST', '/privacy/remove', '删除用户审计数据', 'manage', 'accepted', req => privacy.remove(req.body, req));
   route('GET', '/app/list', '接入应用列表', 'view', 'any', () => app.list());
+
+  const { issue, sourcemap, performance, alert } = services;
+  route('GET', '/log/list', '日志列表', 'sensitive', 'logList', req => query.list('log', req.query, req));
+  route('GET', '/log/detail', '日志详情', 'sensitive', 'log', req => query.detail('log', req.query.id, req));
+  route('GET', '/log/context', '日志上下文', 'sensitive', 'logContext', req => query.context(req.query, req));
+  route('GET', '/analytics/api', '接口性能', 'view', 'any', req => performance.api(req.query));
+  route('GET', '/issue/list', 'Issue 列表', 'view', 'any', req => issue.list(req.query));
+  route('GET', '/issue/detail', 'Issue 详情', 'view', 'any', req => issue.detail(req.query));
+  route('POST', '/issue/status', '修改 Issue 状态', 'manage', 'any', req => issue.setStatus(req.body, req));
+  const upload = { bodyLimit: Math.max(10, Math.ceil((((options.sourcemap && options.sourcemap.maxBytes) || 100 * 1024 * 1024) * 1.2) / 1048576)) * 1048576 };
+  route('GET', '/sourcemap/list', 'Source Map 列表', 'view', 'any', req => sourcemap.list(req.query));
+  route('GET', '/sourcemap/missing', '缺少 Source Map 的脚本', 'view', 'any', req => sourcemap.missing(req.query));
+  route('POST', '/sourcemap/upload', '上传 Source Map', 'manage', 'any', req => sourcemap.upload(req.body, req), upload);
+  route('POST', '/sourcemap/remove', '删除 Source Map', 'manage', 'any', req => sourcemap.remove(req.body, req));
+  route(
+    'POST',
+    '/sourcemap/push',
+    '构建流程上传 Source Map',
+    null,
+    'any',
+    req => sourcemap.upload(req.body, req, req.auditUploader),
+    Object.assign(
+      {
+        onRequest: [
+          async req => {
+            req.auditUploader = await sourcemap.authorize(req.headers.authorization, registry);
+          }
+        ]
+      },
+      upload
+    )
+  );
+  if (alert) {
+    route('GET', '/alert/options', '告警选项', 'view', 'any', () => alert.options());
+    route('GET', '/alert/rule/list', '告警规则列表', 'view', 'any', req => alert.rules(req.query));
+    route('POST', '/alert/rule/save', '保存告警规则', 'manage', 'any', req => alert.saveRule(req.body, req));
+    route('POST', '/alert/rule/remove', '删除告警规则', 'manage', 'any', req => alert.removeRule(req.body, req));
+    route('POST', '/alert/rule/test', '测试告警通知', 'manage', 'any', req => alert.testRule(req.body, req));
+    route('GET', '/alert/list', '告警列表', 'view', 'any', req => alert.list(req.query));
+    route('GET', '/alert/detail', '告警详情', 'view', 'any', req => alert.detail(req.query));
+  }
   if (!registry) return;
   route('POST', '/app/create', '创建接入应用', 'manage', 'any', req => app.create(req.body, req));
   route('POST', '/app/save', '修改接入应用', 'manage', 'any', req => app.save(req.body, req));

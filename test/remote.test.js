@@ -72,7 +72,7 @@ describe('独立审计中心与远程上报', function () {
     assert.equal((await center.api(`/trace/detail?app=a&traceId=${traceId}`)).data.apiCalls.length, 1);
     assert.equal((await center.api('/overview?app=a')).data.apiCalls, 1);
     assert.equal((await center.api('/overview')).data.apiCalls, 2);
-    assert.ok((await center.api('/app/list')).data.pageData[0].usedBytes > 0);
+    assert.ok((await center.api('/app/list')).data.pageData.find(item => item.app === 'a').usedBytes > 0);
 
     await center.api('/privacy/remove', { app: 'a', actorId: 'u1' });
     for (let i = 0; i < 50 && (await center.api('/session/list?app=a')).data.pageData.length; i++) await new Promise(r => setTimeout(r, 20));
@@ -83,7 +83,18 @@ describe('独立审计中心与远程上报', function () {
   it('浏览器上报校验 clientKey 与来源', async () => {
     const { app } = await register('web', { allowedOrigins: ['https://web.com'] });
     const ctx = { visitorId: id(), sessionId: id() };
-    assert.equal((await center.send([{}], ctx)).statusCode, 401);
+    const self = (await center.api('/app/list')).data.pageData.find(item => item.app === 'demo');
+    assert.equal(self.title, 'demo');
+    assert.equal(self.reporters.length, 1);
+    assert.equal(self.reporters[0].health.status, 'ready');
+    assert.ok(Date.now() - self.reporters[0].lastSeenAt < 60000);
+    assert.equal((await center.send([{}], ctx)).data.accepted, 1);
+    await center.flush();
+    const [own] = (await center.api('/event/list?app=demo')).data.pageData;
+    // 宿主接口记录原始会话 ID，自身页面上报须一致才能关联
+    assert.equal(own.sessionId, ctx.sessionId);
+    assert.equal((await center.api('/app/remove', { app: 'demo' })).statusCode, 400);
+    assert.equal((await center.send([{}], { ...ctx, clientKey: 'pub_missing' })).statusCode, 401);
     assert.equal((await center.send([{}], { ...ctx, clientKey: app.clientKey })).statusCode, 403);
     const res = await center.inject({
       method: 'POST',
@@ -94,6 +105,7 @@ describe('独立审计中心与远程上报', function () {
     assert.equal(res.json().accepted, 1);
     await center.flush();
     assert.equal((await center.api('/event/list?app=web')).data.pageData[0].env, 'prod');
+    assert.notEqual((await center.api('/event/list?app=web')).data.pageData[0].sessionId, ctx.sessionId);
     assert.equal((await center.api('/event/list?app=web&env=prod')).data.pageData.length, (await center.api('/event/list?app=web')).data.pageData.length);
     assert.equal((await center.api('/event/list?app=web&env=other')).data.pageData.length, 0);
     assert.equal((await center.api('/session/list?app=web&env=other')).data.pageData.length, 0);
@@ -132,7 +144,7 @@ describe('独立审计中心与远程上报', function () {
     assert.equal(o.errors, 1);
     assert.equal(o.apis.calls[0].route, 'POST /orders');
     assert.deepEqual(o.errorTypes, [{ name: 'server', value: 1 }]);
-    assert.equal((await center.api('/app/list')).data.pageData[0].reporters[0].instanceId, 'i-1');
+    assert.equal((await center.api('/app/list')).data.pageData.find(item => item.app === 'biz').reporters[0].instanceId, 'i-1');
   });
 
   it('包装响应下正常上报，清理分段后释放用量', async () => {

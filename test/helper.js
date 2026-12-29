@@ -27,8 +27,8 @@ const wrapper = fp(
   { name: 'fastify-response-data-format' }
 );
 
-const createApp = async ({ shared = false, wrap = false, routes, ...options } = {}) => {
-  const app = Fastify({ trustProxy: true });
+const createApp = async ({ shared = false, wrap = false, routes, logger = false, ...options } = {}) => {
+  const app = Fastify({ trustProxy: true, logger });
   audit.createCollector(app);
   const sequelize = { db: dbConfig(), modelsPath: false, sqlPath: false };
   if (!shared) sequelize.connections = { audit: audit.createConnectionConfig(dbConfig()) };

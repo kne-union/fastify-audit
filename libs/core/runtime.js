@@ -1,5 +1,15 @@
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const { fixed } = require('../schema/tables');
-const { buildLimits, sanitize, resolve } = require('./config');
+const { createStats } = require('./stats');
+const { createLogs } = require('./logs');
+const { createSourcemaps } = require('./sourcemaps');
+const { createIssues } = require('./issues');
+const { createNotifiers } = require('./notifiers');
+const { createAlerts } = require('./alerts');
+const { tokensOf, isSevere } = require('../utils/log');
+const { buildLimits, sanitize, resolve, presentLimits } = require('./config');
 const { tbl, shortHash } = require('./store');
 const createQueue = require('./queue');
 const { createStorage } = require('./storage');
@@ -82,11 +92,12 @@ const pluginDenyPrefixes = fastify => {
 const createRuntime = ({ fastify, options, store, mode, reporter }) => {
   const log = fastify.log;
   const bodyAllowed = mode === 'dedicated' || mode === 'remote' || options.allowSharedDb === true;
-  const limits = buildLimits(mode, options.config || {}, bodyAllowed);
+  const logAllowed = bodyAllowed && options.logs !== false;
+  const limits = buildLimits(mode, options.config || {}, bodyAllowed, logAllowed);
   let overrides = {};
   let config = resolve(limits);
   let redactor = createRedactor();
-  const spans = mode === 'dedicated' ? { body: 6 * HOUR, light: DAY } : { body: DAY, light: 7 * DAY };
+  const spans = mode === 'dedicated' ? { body: 6 * HOUR, log: DAY, light: DAY } : { body: DAY, log: DAY, light: 7 * DAY };
   const owner = text(`${options.instanceId}:${createTraceId().slice(0, 8)}`, 128);
   const geo = createGeoResolver(options.geo, log);
   const storage = createStorage(options.storage, store || { tables: {} });
@@ -134,10 +145,11 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
   const retentionOf = (kind, category) => {
     const r = config.retentionDays;
     if (kind === 'api_body') return (category === 'e' ? r.bodyError : r.body) * DAY;
+    if (kind === 'log') return (category === 'e' ? r.logError : r.log) * DAY;
     if (kind === 'api_call') return (category === 'n' ? r.apiCall : r.apiCallKept) * DAY;
     return r.event * DAY;
   };
-  const capacityOf = kind => (kind === 'api_body' ? 'body' : 'light');
+  const capacityOf = kind => (kind === 'api_body' ? 'body' : kind === 'log' ? 'log' : 'light');
   const spanOf = kind => spans[capacityOf(kind)];
   const rangeOf = (kind, time) => {
     const span = spanOf(kind);
@@ -165,15 +177,25 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
 
   // ---------- 采样前计数 ----------
   let counters = new Map();
+  const stats = createStats({ store });
+  let remoteFeatures = [];
+  const FEATURES = ['logs', 'issues', 'sourcemap', 'apiStats', 'alerts'].filter(f => f !== 'alerts' || options.alerting !== false);
+  const supports = feature => !reporter || remoteFeatures.includes(feature);
   const count = (metric, { app = base.app, env = base.env, dim = '', time = Date.now(), value = 1 } = {}) => {
+    stats.count(metric, { app, env, dim, time, value });
+    countHourly(metric, { app, env, dim, time, value });
+  };
+  const countHourly = (metric, { app, env, dim = '', time, value }) => {
     const bucket = Math.floor(time / HOUR) * HOUR;
     const key = `${bucket}|${app}|${env}|${metric}|${dim}`;
     const found = counters.get(key);
     if (found) found.value += value;
     else if (counters.size < 20000) counters.set(key, { id: shortHash(key), app, env, metric, dim, bucket, value });
   };
+  const countStats = (call, { app = base.app, env = base.env, time }) => stats.countCall(call, { app, env, time });
   // 接口调用按总量、结果和路由计数，不受明细采样影响
-  const countCall = ({ method, route, outcome, slow, durationMs }, at) => {
+  const countCall = ({ method, route, outcome, slow, durationMs }, at = {}) => {
+    countStats({ method, route, outcome, slow, durationMs }, at);
     const dim = text(`${method} ${route || 'unknown'}`, 200);
     count('api', at);
     count('api_route', Object.assign({ dim }, at));
@@ -207,12 +229,26 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
   const overQuota = app => !!options.center && (appUsage.get(app) || 0) >= quotaOf(app);
 
   let counterBatch = null;
+  const pendingStats = [];
+  const flushRemoteStats = async () => {
+    const fresh = stats.drain();
+    if (supports('apiStats')) for (let i = 0; i < fresh.length; i += 1000) pendingStats.push(reporter.newBatch({ stats: fresh.slice(i, i + 1000) }));
+    if (pendingStats.length > 100) pendingStats.splice(0, pendingStats.length - 100);
+    while (pendingStats.length) {
+      try {
+        await reporter.send(pendingStats[0]);
+      } catch (err) {
+        if (!err.permanent) throw err;
+      }
+      pendingStats.shift();
+    }
+  };
   const flushRemoteCounters = async () => {
     if (!counterBatch) {
       if (!counters.size) return;
       const part = [...counters.entries()].slice(0, 1000);
       part.forEach(([key]) => counters.delete(key));
-      counterBatch = reporter.newBatch({ counters: part.map(([, { metric, dim, bucket, value }]) => ({ metric, dim, bucket, value })) });
+      counterBatch = reporter.newBatch({ minute: supports('apiStats') || undefined, counters: part.map(([, { metric, dim, bucket, value }]) => ({ metric, dim, bucket, value })) });
     }
     try {
       await reporter.send(counterBatch);
@@ -223,8 +259,20 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
     if (counters.size && state.status === 'ready') return flushRemoteCounters();
   };
 
+  let reportedDrops = 0;
   const flushCounters = async () => {
-    if (reporter) return flushRemoteCounters();
+    const drops = Object.values(queue.stats.dropped).reduce((a, b) => a + b, 0);
+    if (drops > reportedDrops) {
+      stats.count('dropped', { app: base.app, env: base.env, value: drops - reportedDrops });
+      reportedDrops = drops;
+    }
+    if (reporter) {
+      await flushRemoteCounters();
+      return flushRemoteStats();
+    }
+    await sourcemaps.flushMissing().catch(err => warn(err, '缺失脚本记录写入失败'));
+    if (state.paused.has('rollup')) stats.clear();
+    else await stats.flush();
     if (!counters.size || state.paused.has('rollup')) return;
     const pending = counters;
     counters = new Map();
@@ -345,6 +393,8 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
       }
       if (ctx.firstSeenAt && (!row.firstSeenAt || ctx.firstSeenAt < row.firstSeenAt)) row.firstSeenAt = ctx.firstSeenAt;
       if (ctx.label) row.label = ctx.label;
+      if (!row.language && ctx.language) row.language = ctx.language;
+      if (!row.systemLanguage && ctx.systemLanguage) row.systemLanguage = ctx.systemLanguage;
       row.lastSeenAt = Math.max(row.lastSeenAt, event.occurredAt);
       row.lastActiveAt = Math.max(row.lastActiveAt, event.occurredAt);
       if (event.type === 'track' && event.name === 'pageview') {
@@ -464,11 +514,15 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
     if (!payload) {
       const calls = [];
       const events = [];
+      const logRows = [];
       batch.forEach(({ item }) => {
-        if (item.kind === 'event') events.push(item.row);
+        if (item.kind === 'log') {
+          const row = buildLogRow(item);
+          if (row && supports('logs')) logRows.push(row);
+        } else if (item.kind === 'event') events.push(item.row);
         else calls.push(item.body ? Object.assign({}, item.row, { body: Object.assign({ truncated: item.body.truncated, reason: item.body.reason }, redactBody(item.row, item.body)) }) : item.row);
       });
-      payload = reporter.newBatch({ calls, events, binds: takeBinds() });
+      payload = reporter.newBatch(Object.assign({ calls, events, binds: takeBinds(), minute: supports('apiStats') || undefined }, logRows.length ? { logs: logRows } : null));
       remoteBatches.set(batch, payload);
     }
     try {
@@ -499,13 +553,25 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
     });
   };
 
+  const keptEvents = new WeakMap();
   const handleBatch = async batch => {
     if (reporter) return sendBatch(batch);
     if (state.status !== 'ready') throw new Error('audit store unavailable');
     const bodies = [];
     const calls = [];
     const events = [];
+    const logRows = [];
     for (const { item } of batch) {
+      if (item.kind === 'log') {
+        const row = buildLogRow(item);
+        if (!row) continue;
+        if (state.paused.has('log') || overQuota(row.app)) queue.stats.dropped.log++;
+        else {
+          if (row.tokens === undefined) row.tokens = tokensOf(row);
+          logRows.push({ category: isSevere(row.level) ? 'e' : 'n', row });
+        }
+        continue;
+      }
       Object.assign(item.row, item.ip ? pick(await geo.lookup(item.ip)) : null);
       if (item.kind === 'event') {
         const ctx = item.row._session;
@@ -531,10 +597,21 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
     const fresh = events.filter(e => !e._synced && e._session);
     if (fresh.length) await syncSessions(fresh);
     fresh.forEach(e => (e._synced = true));
+    // 聚合失败时仍保存明细，重试时不重复累加
+    let kept = keptEvents.get(batch);
+    if (!kept) {
+      kept = await issues.process(events).catch(err => {
+        warn(err, '错误聚合失败');
+        return events;
+      });
+      keptEvents.set(batch, kept);
+    }
     await writeSegmented(
       'event',
-      events.map(row => ({ category: 'n', row }))
+      kept.map(row => ({ category: 'n', row }))
     );
+    await writeSegmented('log', logRows);
+    state.failing = false;
     state.error = null;
   };
 
@@ -550,6 +627,7 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
         },
         onError: err => {
           state.error = err.message;
+          state.failing = true;
           warn(err, '批量写入失败');
         }
       },
@@ -557,6 +635,33 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
       options.queue
     )
   );
+
+  // ---------- 日志 ----------
+  const logsOn = () => !!(config.enabled && config.logEnabled && supports('logs'));
+  const logs = createLogs({
+    options,
+    base,
+    getRedactor: () => redactor,
+    enabled: logsOn,
+    push: (item, bytes) => queue.push(item.critical ? 'normal' : 'log', item, bytes),
+    drop: () => queue.stats.dropped.log++,
+    link: request => {
+      const route = (request.routeOptions && request.routeOptions.url) || null;
+      if (route && (matchRoute(route, config.excludeRoutes) || (options.skipRoutes && matchRoute(route, options.skipRoutes)))) return null;
+      const actor = request.userInfo ? normalizeActor(safeActor(request)) : null;
+      return { traceId: request.auditTraceId || null, sessionId: request.auditSessionId || null, route: text(route), actorId: actor ? actor.actorId : null };
+    }
+  });
+  function buildLogRow(item) {
+    try {
+      const row = logs.build(item);
+      // 敏感路由上的日志只保留错误字段
+      if (row && row.payload && row.route && redactor.isDeniedRoute(row.route)) row.payload = row.payload.err ? { err: row.payload.err } : null;
+      return row;
+    } catch (e) {
+      return null;
+    }
+  }
 
   // ---------- 接口采集 ----------
   const sizeOf = value => (value == null ? 0 : typeof value === 'string' ? Buffer.byteLength(value) : value.length || 0);
@@ -675,6 +780,30 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
       const sessionId = request.auditSessionId;
       const bizId = text(options.resolveBizId ? options.resolveBizId(request) : request.auditBizId, 128);
       if (actor && sessionId) bindActor(sessionId, actor, bizId, startedAt);
+      if (actor) logs.tee.done(request, actor.actorId);
+      if (outcome === 'server_error' && options.captureServerErrors !== false && supports('issues')) {
+        const error = audit.error;
+        audit.error = null;
+        const sensitive = redactor.isDeniedRoute(policy.route);
+        // 敏感路由的报错信息可能带有凭据，只保留类型与位置
+        const source =
+          error && !sensitive
+            ? error
+            : {
+                name: (error && error.name) || `HTTP ${statusCode}`,
+                message: `${request.method} ${policy.route} 返回 ${statusCode}`,
+                stack:
+                  error && typeof error.stack === 'string'
+                    ? error.stack
+                        .split('\n')
+                        .filter(l => /^\s+at /.test(l))
+                        .join('\n')
+                    : null
+              };
+        try {
+          pushError(source, Object.assign({ traceId, sessionId, bizId, route: policy.route, payload: { method: request.method, statusCode } }, actor || {}));
+        } catch (e) {}
+      }
 
       const ua = text(request.headers['user-agent'], 512);
       const common = Object.assign({ id: createId(startedAt), eventId: traceId, occurredAt: startedAt, receivedAt: startedAt, traceId, sessionId, bizId }, base, actor || {});
@@ -743,14 +872,17 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
   };
 
   // 服务端错误
-  const captureError = (error, { request, errorType = 'server', name, payload, traceId, bizId, sessionId, actorId, actorType, tenantId, route } = {}) => {
+  function captureError(error, opts = {}) {
+    return pushError(error, Object.assign({}, opts, { counted: true, time: null }));
+  }
+  function pushError(error, { request, errorType = 'server', name, payload, fingerprint, traceId, bizId, sessionId, actorId, actorType, tenantId, route, counted, time } = {}) {
     if (!config.enabled) return null;
-    const now = Date.now();
+    const now = time || Date.now();
     const id = createId(now);
     const actor = normalizeActor(actorId != null ? { actorId, actorType, tenantId } : request ? safeActor(request) : null) || {};
     const message = text(redactor.redactText(String((error && error.message) || error || 'Unknown error').slice(0, 2000)), 1000);
     const type = text(errorType, 32);
-    countError(type, { time: now });
+    if (counted) countError(type, { time: now });
     const row = Object.assign({}, base, actor, {
       id,
       eventId: id,
@@ -771,7 +903,60 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
         stack: error && typeof error.stack === 'string' ? redactor.redactText(error.stack.slice(0, 8000)) : null
       })
     });
+    delete row.payload.frames;
+    delete row.payload.mappedStack;
+    if (fingerprint) row.payload.fingerprint = text([].concat(fingerprint).join('|'), 200);
     return queue.push('critical', { kind: 'event', row }, 1500) ? row : null;
+  }
+
+  // 崩溃时同步落盘，下次启动补报
+  const crashDir = options.crashDir || path.join(os.tmpdir(), `kne-audit-crash-${shortHash(`${process.cwd()}|${options.app}|${options.env}`)}`);
+  let crashes = 0;
+  // 忽略其他用户预置的目录
+  const ownDir = () => !process.getuid || fs.lstatSync(crashDir).uid === process.getuid();
+  const onCrash = (error, origin) => {
+    try {
+      // 宿主自行兜底未捕获异常时限制落盘次数
+      if (!config.enabled || crashes++ >= 5) return;
+      const clean = (v, max) => text(redactor.redactText(String(v || '').slice(0, max)), max);
+      fs.mkdirSync(crashDir, { recursive: true, mode: 0o700 });
+      if (!ownDir()) return;
+      const info = {
+        time: Date.now(),
+        release: base.release,
+        instanceId: base.instanceId,
+        origin,
+        name: clean((error && error.name) || 'Error', 100),
+        message: clean((error && error.message) || error, 1000),
+        stack: clean(error && error.stack, 8000)
+      };
+      fs.writeFileSync(path.join(crashDir, `${createTraceId()}.json`), JSON.stringify(info), { mode: 0o600 });
+    } catch (e) {}
+  };
+  const recoverCrashes = () => {
+    if (options.captureCrash === false) return;
+    let files = [];
+    try {
+      if (!ownDir()) return;
+      files = fs
+        .readdirSync(crashDir)
+        .filter(f => f.endsWith('.json'))
+        .slice(0, 50);
+    } catch (e) {
+      return;
+    }
+    files.forEach(file => {
+      try {
+        const target = path.join(crashDir, file);
+        const claimed = `${target}.${process.pid}`;
+        fs.renameSync(target, claimed);
+        const info = safeJson(fs.readFileSync(claimed, 'utf8'));
+        fs.unlinkSync(claimed);
+        if (!info || !(info.time > Date.now() - 2 * DAY) || info.time > Date.now()) return;
+        const row = pushError(info, { errorType: 'crash', counted: true, time: info.time, payload: { origin: info.origin } });
+        if (row) Object.assign(row, { release: info.release, instanceId: info.instanceId, receivedAt: Date.now() });
+      } catch (e) {}
+    });
   };
 
   // 出站调用：只记录摘要
@@ -789,7 +974,6 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
         const failed = outcome !== 'success';
         const traceId = (request && request.auditTraceId) || createTraceId();
         const ratio = hashRatio(traceId);
-        if (!failed && !slow && ratio >= config.apiSampleRate) return;
         let template = route;
         if (!template && url) {
           try {
@@ -798,6 +982,10 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
             template = normalizeRoute(url);
           }
         }
+        const outMethod = text(String(method).toUpperCase(), 16);
+        const outRoute = text([service, redactor.redactUrl(template || '')].filter(Boolean).join(' '));
+        countStats({ direction: 'outbound', method: outMethod, route: outRoute, outcome, slow, durationMs }, { time: startedAt });
+        if (!failed && !slow && ratio >= config.apiSampleRate) return;
         const id = createId(startedAt);
         const row = Object.assign({}, base, (request && normalizeActor(safeActor(request))) || {}, {
           id,
@@ -808,8 +996,8 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
           sessionId: request && request.auditSessionId,
           bizId: request && request.auditBizId,
           direction: 'outbound',
-          method: text(String(method).toUpperCase(), 16),
-          route: text([service, redactor.redactUrl(template || '')].filter(Boolean).join(' ')),
+          method: outMethod,
+          route: outRoute,
           path: url ? text(redactor.redactUrl(String(url)), 1024) : null,
           statusCode,
           outcome,
@@ -938,6 +1126,12 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
     }
   };
 
+  // ---------- 排障组件 ----------
+  const sourcemaps = store && createSourcemaps({ options, store, storage, getConfig: () => config, warn });
+  const issues = store && createIssues({ options, store, sourcemaps, stats, warn });
+  const notifiers = store && options.alerting !== false ? createNotifiers(fastify, options) : null;
+  const alerts = notifiers && createAlerts({ options, store, base, state, notifiers, warn, acquireLease: (name, ttl) => acquireLease(name, ttl) });
+
   // ---------- 清理 ----------
   const acquireLease = async (name, ttl) => {
     const now = Date.now();
@@ -971,17 +1165,20 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
     await store.dropSegment(segment, reason);
   };
 
+  const measureRollups = async () => (await Promise.all(['rollup', 'rollup_minute', 'api_stat'].map(kind => store.measureTable(kind === 'api_stat' ? kind : 'rollup', store.tables[kind])))).reduce((a, b) => a + b, 0);
+
   const measure = async () => {
-    const usage = { body: 0, light: 0, rollup: 0 };
+    const usage = { body: 0, log: 0, light: 0, rollup: 0, sourcemap: 0 };
     for (const segment of store.getSegments()) {
       if (segment.droppedAt) continue;
       segment.bytes = await store.measureTable(segment.kind, segment.id).catch(() => 0);
       usage[capacityOf(segment.kind)] += segment.bytes;
     }
-    usage.rollup = await store.measureTable('rollup', store.tables.rollup);
+    usage.rollup = await measureRollups();
     const objects = await storage.usage(['body', 'body-error']);
+    const external = { body: objects.bytes, sourcemap: await sourcemaps.usedBytes() };
     state.objectBacklog = objects.backlog;
-    state.usage = Object.keys(usage).map(category => ({ category, dbBytes: usage[category], objectBytes: category === 'body' ? objects.bytes : 0, limitBytes: config.capacityMB[category] * MB }));
+    state.usage = Object.keys(usage).map(category => ({ category, dbBytes: usage[category], objectBytes: external[category] || 0, limitBytes: config.capacityMB[category] * MB }));
     return state.usage;
   };
 
@@ -991,11 +1188,19 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
       const { category, limitBytes } = item;
       if (used >= limitBytes * 0.8) log.warn(`[audit] ${category} 存储占用已达 ${Math.round((used / limitBytes) * 100)}%`);
       if (used > limitBytes) {
-        if (category === 'rollup') {
-          const [oldest] = await store.select(`SELECT MIN("bucket") AS b FROM ${tbl(store.tables.rollup)}`);
-          const cutoff = Number(oldest.b) + Math.max(HOUR, (now - Number(oldest.b)) * (1 - (limitBytes * 0.9) / used));
-          await removeInBatches(store.tables.rollup, '"bucket" < ?', [Math.min(cutoff, now - HOUR)], Date.now() + 20000);
-          used = await store.measureTable('rollup', store.tables.rollup);
+        if (category === 'sourcemap') used = await sourcemaps.evict();
+        else if (category === 'rollup') {
+          // 先淘汰一小时前的分钟汇总
+          await removeInBatches(store.tables.rollup_minute, '"bucket" < ?', [now - HOUR], Date.now() + 10000);
+          await removeInBatches(store.tables.api_stat, `"grain" = 'm' AND "bucket" < ?`, [now - HOUR], Date.now() + 10000);
+          used = await measureRollups();
+          if (used > limitBytes) {
+            const [oldest] = await store.select(`SELECT MIN("bucket") AS b FROM ${tbl(store.tables.rollup)}`);
+            const cutoff = Number(oldest.b) + Math.max(HOUR, (now - Number(oldest.b)) * (1 - (limitBytes * 0.9) / used));
+            await removeInBatches(store.tables.rollup, '"bucket" < ?', [Math.min(cutoff, now - HOUR)], Date.now() + 20000);
+            await removeInBatches(store.tables.api_stat, '"bucket" < ?', [Math.min(cutoff, now - HOUR)], Date.now() + 10000);
+            used = await measureRollups();
+          }
         } else {
           const rank = s => (s.category === 'e' ? 2 : s.category === 'k' ? 1 : 0);
           const victims = store
@@ -1080,7 +1285,8 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
         for (const [kind, categories] of [
           ['event', ['n']],
           ['api_call', ['n', 'k', 'e']],
-          ['api_body', config.bodyEnabled ? ['n', 'e'] : []]
+          ['api_body', config.bodyEnabled ? ['n', 'e'] : []],
+          ['log', config.logEnabled ? ['n', 'e'] : []]
         ]) {
           for (const category of categories) {
             const [, end] = rangeOf(kind, now);
@@ -1091,6 +1297,12 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
         await removeInBatches(store.tables.action, '"occurred_at" < ?', [now - r.action * DAY], deadline);
         await removeInBatches(store.tables.session, '"last_seen_at" < ?', [now - r.session * DAY], deadline);
         await removeInBatches(store.tables.rollup, '"bucket" < ?', [now - r.rollup * DAY], deadline);
+        await removeInBatches(store.tables.rollup_minute, '"bucket" < ?', [now - r.minute * DAY], deadline);
+        await removeInBatches(store.tables.api_stat, `("grain" = 'm' AND "bucket" < ?) OR "bucket" < ?`, [now - r.minute * DAY, now - r.rollup * DAY], deadline);
+        await removeInBatches(store.tables.issue, '"last_seen_at" < ?', [now - r.issue * DAY], deadline);
+        await removeInBatches(store.tables.alert, `"status" = 'resolved' AND "resolved_at" < ?`, [now - r.alert * DAY], deadline);
+        await removeInBatches(store.tables.script, '"last_seen_at" < ?', [now - 30 * DAY], deadline);
+        await sourcemaps.cleanup(now);
         await removeInBatches(store.tables.segment, '"dropped_at" IS NOT NULL AND "dropped_at" < ?', [now - 60 * DAY], deadline);
         await enforceCapacity(now);
         await measure();
@@ -1155,10 +1367,14 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
     timers.push(timer);
   };
 
+  let firstBeat = true;
   const heartbeat = async () => {
     const data = await reporter.heartbeat({ instanceId: base.instanceId, release: base.release, health: health() });
     Object.assign(base, { app: data.app, env: data.env });
+    remoteFeatures = Array.isArray(data.features) ? data.features : [];
     applyConfig(data.config);
+    if (firstBeat) recoverCrashes();
+    firstBeat = false;
     if (typeof data.keepRatio === 'number') options.keepRatio = data.keepRatio;
     if (data.bodyRawLimit) options.bodyRawLimit = Math.min(rawLimit, data.bodyRawLimit);
     state.status = 'ready';
@@ -1186,10 +1402,14 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
     await loadUsage();
     for (const hook of hooksForStart) await hook();
     await store.loadSegments();
+    await store.upgradeFixed();
+    await store.upgradeSegments();
     await refreshConfig();
     state.status = 'ready';
     state.error = null;
     queue.start();
+    recoverCrashes();
+    if (alerts && options.alertInterval > 0) every(options.alertInterval, () => alerts.evaluateAll(), '告警评估失败');
     every(options.sessionInterval, syncIdleSessions, '会话同步失败');
     every(options.rollupInterval, () => state.status === 'ready' && flushCounters(), '汇总写入失败');
     every(5000, flushActions, '操作审计写入失败');
@@ -1202,12 +1422,18 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
 
   const stop = async () => {
     timers.forEach(clearInterval);
+    process.removeListener('uncaughtExceptionMonitor', onCrash);
+    if (issues) issues.stop();
     queue.stop();
     let timeout;
-    await Promise.race([Promise.all([state.status === 'ready' ? flush() : null, cleaning && cleaning.catch(() => {}), jobsRunning && jobsRunning.catch(() => {})]), new Promise(r => (timeout = setTimeout(r, options.shutdownTimeout)))]);
+    await Promise.race([
+      Promise.all([state.status === 'ready' ? flush() : null, cleaning && cleaning.catch(() => {}), jobsRunning && jobsRunning.catch(() => {}), alerts && alerts.settle().catch(() => {})]),
+      new Promise(r => (timeout = setTimeout(r, options.shutdownTimeout)))
+    ]);
     clearTimeout(timeout);
     state.status = 'stopped';
-    if (store && options.cleanupInterval > 0) await Promise.race([store.remove(`DELETE FROM ${tbl(store.tables.lease)} WHERE "owner" = ?`, [owner]).catch(() => {}), new Promise(r => setTimeout(r, 1000).unref())]);
+    if (store && (options.cleanupInterval > 0 || (alerts && options.alertInterval > 0)))
+      await Promise.race([store.remove(`DELETE FROM ${tbl(store.tables.lease)} WHERE "owner" = ?`, [owner]).catch(() => {}), new Promise(r => setTimeout(r, 1000).unref())]);
     geo.close();
     if (reporter) reporter.close();
   };
@@ -1226,8 +1452,11 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
     paused: [...state.paused]
   });
 
+  if (options.captureCrash !== false && (options.captureRequests ?? !options.center)) process.on('uncaughtExceptionMonitor', onCrash);
+
   const capabilities = () => {
     const s = storage.status();
+    const maps = sourcemaps ? sourcemaps.status() : { enabled: false, reason: null };
     return {
       mode,
       center: !!options.center,
@@ -1236,10 +1465,24 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
       storage: s.enabled,
       storageProvider: s.provider,
       storageReason: s.reason,
-      logs: false,
-      alerts: false,
-      sourcemap: false,
-      replay: false
+      logs: logsOn(),
+      logsReason: !logAllowed
+        ? bodyAllowed
+          ? '日志采集未启用'
+          : '未配置独立审计库，日志采集默认关闭'
+        : !config.logEnabled
+          ? '日志采集已关闭'
+          : !logsOn()
+            ? '日志采集不可用'
+            : !state.logAttached && (options.captureRequests ?? !options.center)
+              ? '未能接管宿主日志，请确认 Fastify logger 已开启或使用 createLogStream'
+              : null,
+      issues: true,
+      alerts: !!alerts,
+      sourcemap: maps.enabled,
+      sourcemapReason: maps.enabled ? null : maps.reason,
+      replay: false,
+      planned: ['replay']
     };
   };
 
@@ -1260,6 +1503,14 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
       return redactor;
     },
     retentionOf,
+    logs,
+    stats,
+    countStats,
+    sourcemaps,
+    alerts,
+    notifiers,
+    features: FEATURES,
+    addLog: row => queue.push(isSevere(row.level) ? 'normal' : 'log', { kind: 'log', row }, 800),
     bindActor,
     pushAction,
     addCall: (item, heavy) => queue.push(item.critical ? 'critical' : 'normal', item, 800, heavy),
@@ -1272,6 +1523,7 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
     runJobs: () => setImmediate(() => jobsNow().catch(err => warn(err, '删除任务执行失败'))),
     saveConfig,
     count,
+    countHourly,
     countCall,
     countError,
     addEvent: (event, ip) => queue.push(event.type === 'error' ? 'critical' : 'normal', { kind: 'event', row: event, ip }, 600 + (event._size || 0)),

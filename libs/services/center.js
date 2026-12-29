@@ -1,6 +1,8 @@
 const fp = require('fastify-plugin');
 const { scopedId } = require('../core/registry');
 const { shortHash } = require('../core/store');
+const logUtil = require('../utils/log');
+const { FIELDS } = require('../utils/stats');
 const { REQUEST_HEADERS, RESPONSE_HEADERS, normalizeActor } = require('../core/runtime');
 const { parseUserAgent, normalizeIp } = require('../utils/client-info');
 const { DAY, createId, createTraceId, hashRatio, text, int, clamp, httpError, Lru } = require('../utils/common');
@@ -9,6 +11,7 @@ const OUTCOMES = ['success', 'biz_error', 'client_error', 'server_error', 'abort
 const METRICS = ['api', 'api_error', 'error', 'pv'];
 const DIM_METRICS = ['pv_route', 'api_route', 'api_route_ms', 'api_route_slow', 'api_route_error', 'api_outcome', 'error_type'];
 const MAX_ITEMS = 2000;
+const STAT_METRICS = ['pv', 'api', 'api_error', 'error', 'dropped', 'error_type', 'event'];
 
 const isObject = value => !!value && typeof value === 'object' && !Array.isArray(value);
 const listOf = value => (Array.isArray(value) ? value : []);
@@ -24,9 +27,9 @@ module.exports = fp(async (fastify, options) => {
 
   services.app = {
     list: async () => {
-      if (!registry) return { center: false, selfApp: options.app, pageData: [] };
+      if (!registry) return { center: false, selfApp: options.app, features: runtime.features, pageData: [] };
       ensure();
-      return { center: true, selfApp: options.app, pageData: await registry.list() };
+      return { center: true, selfApp: options.app, features: runtime.features, pageData: await registry.list() };
     },
     create: async (input = {}, request) => {
       ensure();
@@ -81,11 +84,11 @@ module.exports = fp(async (fastify, options) => {
 
   const ingest = (app, batch) => {
     if (!isObject(batch)) throw httpError(400, '上报格式不正确');
-    const groups = ['calls', 'events', 'actions', 'binds', 'counters'].map(k => listOf(batch[k]));
+    const groups = ['calls', 'events', 'actions', 'binds', 'counters', 'logs', 'stats'].map(k => listOf(batch[k]));
     const total = groups.reduce((sum, g) => sum + g.length, 0);
     if (total > MAX_ITEMS) throw httpError(413, `单批最多 ${MAX_ITEMS} 条`);
-    const [calls, events, actions, binds, counters] = groups;
-    registry.consume(app, Math.max(1, calls.length + events.length + actions.length));
+    const [calls, events, actions, binds, counters, logs, stats] = groups;
+    registry.consume(app, Math.max(1, calls.length + events.length + actions.length + logs.length));
 
     const batchKey = text(batch.batchId, 64) && `${app.id}:${text(batch.batchId, 64)}`;
     if (batchKey && batches.has(batchKey)) return { accepted: 0, rejected: 0, duplicate: true };
@@ -178,7 +181,7 @@ module.exports = fp(async (fastify, options) => {
     });
 
     if (!config.enabled) {
-      result.rejected += calls.length + events.length + counters.length;
+      result.rejected += calls.length + events.length + counters.length + logs.length + stats.length;
       return result;
     }
 
@@ -187,8 +190,37 @@ module.exports = fp(async (fastify, options) => {
       if (!value || value < 0 || !(METRICS.includes(item.metric) || DIM_METRICS.includes(item.metric))) return done(false);
       const n = Math.min(value, item.metric === 'api_route_ms' ? 1e12 : 1e9);
       const dim = DIM_METRICS.includes(item.metric) ? text(redactor.redactUrl(text(item.dim, 200) || 'other'), 200) : '';
-      runtime.count(item.metric, Object.assign({ dim, value: n, time: timeOf(item.bucket, config.retentionDays.rollup * DAY) }, env));
+      const time = timeOf(item.bucket, config.retentionDays.rollup * DAY);
+      // 带 minute 标记的采集端单独上报分钟计数
+      if (batch.minute === true) runtime.countHourly(item.metric, Object.assign({ dim, value: n, time }, env));
+      else runtime.count(item.metric, Object.assign({ dim, value: n, time: Math.floor(time / 3600000) === Math.floor(now / 3600000) ? now : time }, env));
       done(true);
+    });
+
+    stats.forEach(item => {
+      if (!isObject(item)) return done(false);
+      const time = timeOf(item.bucket, 2 * DAY);
+      if (item.metric !== undefined) {
+        const value = size(item.value);
+        if (!value || !STAT_METRICS.includes(item.metric)) return done(false);
+        const dim = item.metric === 'error_type' || item.metric === 'event' ? clean(item.dim, 100) || 'other' : '';
+        runtime.stats.count(item.metric, Object.assign({ dim, time, value: Math.min(value, 1e9) }, env));
+        return done(true);
+      }
+      if (!size(item.calls)) return done(false);
+      const row = Object.assign({ bucket: time, direction: item.direction === 'outbound' ? 'outbound' : 'inbound', dim: text(redactor.redactUrl(text(item.dim, 200) || 'other'), 200) }, env);
+      FIELDS.forEach(f => (row[f] = size(item[f]) || 0));
+      runtime.stats.addCallStats(row);
+      done(true);
+    });
+
+    logs.forEach(item => {
+      if (!isObject(item) || !config.logEnabled) return done(false);
+      const { id, occurredAt, receivedAt, release, instanceId, sessionId, traceId, actorId } = common(item, 2 * DAY);
+      const built = logUtil.buildLog(redactor, { level: item.level, message: typeof item.message === 'string' ? item.message : '', module: item.module, payload: isObject(item.payload) ? item.payload : null });
+      if (!built.message && !built.payload) return done(false);
+      const route = text(redactor.redactUrl(text(item.route, 255) || ''), 255);
+      done(runtime.addLog(Object.assign({ id, occurredAt, receivedAt, release, instanceId, sessionId, traceId, actorId, route }, env, built, { truncated: built.truncated || item.truncated === true })));
     });
     // 直接调用接口且未单独上报计数的接入方，按收到的明细计数
     const autoCount = batch.counted !== true && !counters.length;
@@ -228,6 +260,9 @@ module.exports = fp(async (fastify, options) => {
       });
       if (autoCount && direction === 'inbound') {
         runtime.countCall(row, Object.assign({ time: row.occurredAt }, env));
+      } else if (batch.minute !== true) {
+        // 旧版采集端不上报耗时分布，按明细近似
+        runtime.countStats(row, Object.assign({ time: row.occurredAt }, env));
       }
       if (direction === 'inbound' && row.actorId && row.sessionId && batch.counted !== true) runtime.bindActor(row.sessionId, normalizeActor(row), row.bizId, row.occurredAt, app.id);
       const entry = { kind: 'api_call', row, ip, critical, category: critical ? 'e' : hashRatio(traceId) < options.keepRatio ? 'k' : 'n' };
@@ -268,6 +303,13 @@ module.exports = fp(async (fastify, options) => {
         referrer: text(redactor.redactUrl(text(item.referrer, 1024) || ''), 1024),
         payload: payload && JSON.stringify(payload).length <= 16384 ? payload : null
       });
+      if (row.payload && !isObject(row.payload) && type === 'error') row.payload = null;
+      if (isObject(row.payload) && type === 'error') {
+        delete row.payload.frames;
+        delete row.payload.mappedStack;
+        if (row.payload.fingerprint) row.payload.fingerprint = text([].concat(row.payload.fingerprint).join('|'), 200);
+      }
+      if (type !== 'error') runtime.stats.count('event', Object.assign({ time: row.occurredAt, dim: row.name }, env));
       if (autoCount && type === 'error') runtime.countError(row.errorType, Object.assign({ time: row.occurredAt }, env));
       done(runtime.addEvent(row, null));
     });
@@ -306,11 +348,12 @@ module.exports = fp(async (fastify, options) => {
         ['release', 'lastSeenAt', 'health']
       );
     }
-    const { enabled, bodyEnabled, apiSampleRate, clientEnabled, clientSampleRate, slowThresholdMs, excludeRoutes, countOnlyRoutes, redactKeys } = runtime.config;
+    const { enabled, bodyEnabled, logEnabled, apiSampleRate, clientEnabled, clientSampleRate, slowThresholdMs, excludeRoutes, countOnlyRoutes, redactKeys } = runtime.config;
     return {
       app: app.id,
       env: app.env,
-      config: { enabled, bodyEnabled, apiSampleRate, clientEnabled, clientSampleRate, slowThresholdMs, excludeRoutes, countOnlyRoutes, redactKeys },
+      features: runtime.features,
+      config: { enabled, bodyEnabled, logEnabled, apiSampleRate, clientEnabled, clientSampleRate, slowThresholdMs, excludeRoutes, countOnlyRoutes, redactKeys },
       keepRatio: options.keepRatio,
       bodyRawLimit: options.bodyRawLimit
     };
