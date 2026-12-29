@@ -34,6 +34,59 @@ describe('@kne/fastify-audit', function () {
       assert.equal(app.audit.runtime.mode, 'dedicated');
     });
 
+    it('仅排障与状态查询路由对 MCP 开放', async () => {
+      const seen = [];
+      await setup({
+        routes: instance => {
+          instance.addHook('onRoute', route => {
+            if (String(route.url).startsWith('/api/v1/audit')) seen.push(route);
+          });
+        }
+      });
+      const open = new Set([
+        'GET /overview',
+        'GET /app/list',
+        'GET /setting/detail',
+        'GET /alert/list',
+        'GET /alert/detail',
+        'GET /analytics/api',
+        'GET /issue/list',
+        'GET /issue/detail',
+        'POST /issue/status',
+        'GET /log/list',
+        'GET /log/detail',
+        'GET /log/context',
+        'GET /event/list',
+        'GET /event/detail',
+        'GET /api-call/list',
+        'GET /api-call/detail',
+        'GET /trace/detail',
+        'GET /session/list',
+        'GET /session/detail',
+        'GET /session/timeline'
+      ]);
+      const found = new Set();
+      seen.forEach(route => {
+        const method = Array.isArray(route.method) ? route.method[0] : route.method;
+        if (method === 'HEAD') return;
+        const key = `${method} ${route.url.slice('/api/v1/audit'.length)}`;
+        const schema = route.schema || {};
+        if (open.has(key)) {
+          found.add(key);
+          assert.equal(schema.hide, undefined, key);
+          assert.equal(schema['x-mcp-deny'], undefined, key);
+          assert.deepEqual(schema['x-mcp-scenarios'], ['审计排障']);
+          assert.equal(schema['x-mcp-confirm'], key === 'POST /issue/status' ? true : undefined, key);
+          return;
+        }
+        assert.equal(schema.hide, true, key);
+        assert.equal(schema['x-mcp-deny'], true, key);
+      });
+      assert.deepEqual([...found].sort(), [...open].sort());
+      assert.equal((await app.api('/event/list?limit=5')).statusCode, 200);
+      assert.equal((await app.api('/issue/status', { status: 'resolved' })).statusCode, 400);
+    });
+
     it('未配置鉴权时拒绝管理接口，公开接口可用', async () => {
       await setup({ getAuthenticate: () => [] });
       assert.equal((await app.api('/overview')).statusCode, 403);

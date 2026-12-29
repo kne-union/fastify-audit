@@ -7,6 +7,53 @@ const deny = async () => {
   throw httpError(403, '审计管理接口未配置鉴权');
 };
 
+const str = { type: 'string' };
+const querystring = (properties, required) => Object.assign({ type: 'object', additionalProperties: true, properties }, required && required.length ? { required } : null);
+const range = { from: str, to: str, app: str, env: str };
+const page = { cursor: str, limit: str };
+const common = { app: str, env: str, actorId: str, sessionId: str, traceId: str, bizId: str, tenantId: str };
+
+// 仅这些路由进入 swagger / MCP。其余保持 hide 与 x-mcp-deny。
+const mcpRoute = (method, path, center) => {
+  const key = `${method} ${path}`;
+  const needApp = center ? ['app'] : [];
+  const schemas = {
+    'GET /overview': querystring(range),
+    'GET /app/list': querystring({}),
+    'GET /setting/detail': querystring({}),
+    'GET /alert/list': querystring(Object.assign({ status: str, ruleId: str, severity: str }, range, page)),
+    'GET /alert/detail': querystring({ id: str }, ['id']),
+    'GET /analytics/api': querystring(Object.assign({ direction: str, route: str, sort: str, limit: str }, range)),
+    'GET /issue/list': querystring(Object.assign({ status: str, errorType: str, release: str, regression: str, keyword: str, sort: str }, range, page), needApp),
+    'GET /issue/detail': querystring(Object.assign({ id: str }, range), ['id']),
+    'GET /log/list': querystring(Object.assign({ keyword: str, level: str, match: str, instanceId: str, module: str, release: str }, common, range, page), needApp),
+    'GET /log/detail': querystring({ id: str }, ['id']),
+    'GET /log/context': querystring({ id: str, size: str }, ['id']),
+    'GET /event/list': querystring(Object.assign({ type: str, name: str, level: str, errorType: str, route: str, visitorId: str, issueId: str, release: str, keyword: str }, common, range, page), needApp),
+    'GET /event/detail': querystring({ id: str }, ['id']),
+    'GET /api-call/list': querystring(Object.assign({ route: str, method: str, outcome: str, statusCode: str, slow: str, direction: str, minDuration: str, keyword: str }, common, range, page), needApp),
+    'GET /api-call/detail': querystring({ id: str }, ['id']),
+    'GET /trace/detail': querystring({ traceId: str, app: str }, center ? ['traceId', 'app'] : ['traceId']),
+    'GET /session/list': querystring(Object.assign({ actorId: str, visitorId: str, sessionId: str, bizId: str, tenantId: str, ip: str }, range, page), needApp),
+    'GET /session/detail': querystring({ sessionId: str }, ['sessionId']),
+    'GET /session/timeline': querystring(Object.assign({ sessionId: str, kind: str }, page), ['sessionId']),
+    'POST /issue/status': null
+  };
+  if (!Object.prototype.hasOwnProperty.call(schemas, key)) return null;
+  if (key === 'POST /issue/status') {
+    return {
+      body: {
+        type: 'object',
+        additionalProperties: true,
+        required: ['status'],
+        properties: { id: str, ids: { type: 'array', items: str }, status: { type: 'string', enum: ['open', 'resolved', 'ignored'] } }
+      },
+      confirm: true
+    };
+  }
+  return { querystring: schemas[key] };
+};
+
 module.exports = fp(async (fastify, options) => {
   const { services } = fastify[options.name];
   const { ingest, query, analytics, setting, privacy, app, serverIngest } = services;
@@ -25,6 +72,15 @@ module.exports = fp(async (fastify, options) => {
   };
 
   const route = (method, path, summary, scope, response, handler, extra = {}) => {
+    const open = mcpRoute(method, path, !!options.center);
+    const schema = open
+      ? Object.assign(
+          { summary, tags: ['审计'], 'x-mcp-scenarios': ['审计排障'], response: { 200: responses[response] } },
+          open.querystring ? { querystring: open.querystring } : null,
+          open.body ? { body: open.body } : null,
+          open.confirm ? { 'x-mcp-confirm': true } : null
+        )
+      : { summary, hide: true, 'x-mcp-deny': true, response: { 200: responses[response] } };
     fastify.route(
       Object.assign(
         {
@@ -32,7 +88,7 @@ module.exports = fp(async (fastify, options) => {
           url: `${options.prefix}${path}`,
           config: { audit: false },
           onRequest: scope ? [authenticate(scope)] : [],
-          schema: { summary, hide: true, 'x-mcp-deny': true, response: { 200: responses[response] } },
+          schema,
           handler
         },
         extra
