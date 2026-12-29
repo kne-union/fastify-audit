@@ -235,7 +235,13 @@ fastify.post('/orders', {
 
 #### HTTP 接口
 
-前缀为 `{prefix}`。时间和 `from`、`to` 均为毫秒时间戳。列表支持 `cursor` 与 `limit`（默认 20，最大 100），返回 `{ pageData, nextCursor }`。全部路由带 `hide` 与 `x-mcp-deny`。
+前缀为 `{prefix}`。时间和 `from`、`to` 均为毫秒时间戳。列表支持 `cursor` 与 `limit`（默认 20，最大 100），返回 `{ pageData, nextCursor }`。
+
+下列只读接口，以及 `POST /issue/status`，进入 OpenAPI，场景为「审计排障」，可供宿主 MCP 在 allowlist 开启后调用。`POST /issue/status` 带 `x-mcp-confirm`。其余路由仍带 `hide` 与 `x-mcp-deny`，不进入 MCP。
+
+- 状态：`GET /overview`、`GET /app/list`、`GET /setting/detail`、`GET /alert/list`、`GET /alert/detail`、`GET /analytics/api`
+- 排障：`GET /issue/list`、`GET /issue/detail`、`GET /log/list`、`GET /log/detail`、`GET /log/context`、`GET /event/list`、`GET /event/detail`、`GET /api-call/list`、`GET /api-call/detail`、`GET /trace/detail`、`GET /session/list`、`GET /session/detail`、`GET /session/timeline`
+- 写操作：`POST /issue/status`
 
 | 方法 | 路径 | 权限 | 说明 |
 |-----|----|----|----|
