@@ -152,8 +152,14 @@ const createRedactor = ({ extraKeys = [], extraDenyPrefixes = [] } = {}) => {
    */
   const redactObject = (input, { side = 'request', route = '' } = {}) => {
     const maskCode = side === 'request' || (side === 'response' && CODE_ROUTE.test(route));
+    let nodes = 0;
+    let chars = 0;
     const walk = (value, depth) => {
-      if (typeof value === 'string') return redactText(value);
+      if (++nodes > 2000 || chars > 65536) return MASK;
+      if (typeof value === 'string') {
+        chars += value.length;
+        return chars > 65536 ? MASK : redactText(value);
+      }
       if (value === null || typeof value !== 'object') return value;
       if (depth > 20) return MASK;
       if (Array.isArray(value)) return value.map(item => walk(item, depth + 1));

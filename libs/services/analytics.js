@@ -2,6 +2,12 @@ const fp = require('fastify-plugin');
 const { tbl } = require('../core/store');
 const { parseRange } = require('../utils/query');
 const { MINUTE, HOUR, DAY, text, matchRoute, httpError } = require('../utils/common');
+
+const requiredApp = (options, app) => {
+  const value = text(app, 128);
+  if (options.center && !value) throw httpError(400, 'app 不能为空');
+  return value;
+};
 const { isCatchAllDim, routePath } = require('../utils/resource');
 
 const METRICS = { pv: 'pv', api: 'apiCalls', api_error: 'apiErrors', error: 'errors', api_route_slow: 'apiSlow', api_route_ms: 'apiMs', res: 'resCalls', res_error: 'resErrors', res_route_slow: 'resSlow', res_route_ms: 'resMs' };
@@ -75,7 +81,7 @@ module.exports = fp(async (fastify, options) => {
 
   const collect = async (query, withApi) => {
     const { from, to } = parseRange(query, { max: Math.max(90 * DAY, runtime.limits.retentionCeiling.rollup * DAY) });
-    const app = text(query.app, 128);
+    const app = requiredApp(options, query.app);
     const env = text(query.env, 128);
     const span = to - from;
     const granularity = span <= 2 * DAY ? 'hour' : 'day';
@@ -306,7 +312,7 @@ module.exports = fp(async (fastify, options) => {
     if (!Object.prototype.hasOwnProperty.call(BREAKDOWN_PARTS, dimension)) throw httpError(400, 'dimension 无效');
     const { from, to } = parseRange(query, { max: Math.max(90 * DAY, runtime.limits.retentionCeiling.rollup * DAY) });
     const name = text(query.name, 200) || null;
-    const app = text(query.app, 128);
+    const app = requiredApp(options, query.app);
     const env = text(query.env, 128);
     const field = `NULLIF(${BREAKDOWN[dimension]}, '')`;
     const scope = `"started_at" >= ? AND "started_at" < ? AND "visitor_id" IS NOT NULL${app ? ' AND "app" = ?' : ''}${env ? ' AND "env" = ?' : ''}`;
@@ -331,6 +337,7 @@ module.exports = fp(async (fastify, options) => {
     traffic: (query = {}) => limitQuery(() => collect(query, false)),
     trafficDetail: (query = {}) => limitQuery(() => trafficDetail(query)),
     overview: async (query = {}) => {
+      requiredApp(options, query.app);
       if (runtime.state.status !== 'ready') {
         // 存储不可用时仍返回健康状态
         const { from, to } = parseRange(query, { max: 3650 * DAY });

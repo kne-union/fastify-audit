@@ -52,8 +52,8 @@ const createQueue = ({
     const entry = { item, bytes: base + heavy, heavy };
     const overflow = () => stats.bytes + entry.bytes > maxBytes;
     if (heavy && breakerOpen()) shed(tier, entry, 'breaker_open', false);
-    if (tier === 'log' && breakerOpen()) {
-      stats.dropped.log += 1;
+    if (tier !== 'critical' && breakerOpen()) {
+      stats.dropped[tier] += 1;
       return false;
     }
     if (overflow()) {
@@ -99,6 +99,11 @@ const createQueue = ({
     for (const tier of TIERS) {
       while (queues[tier].length && batch.length < batchSize && (bytes < batchBytes || !batch.length)) {
         const entry = take(tier);
+        if (breakerOpen() && tier !== 'critical') {
+          shed(tier, entry, 'breaker_open', false);
+          stats.dropped[tier] += 1;
+          continue;
+        }
         if (breakerOpen()) shed(tier, entry, 'breaker_open', false);
         bytes += entry.bytes;
         batch.push({ tier, ...entry });

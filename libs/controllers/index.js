@@ -18,12 +18,12 @@ const mcpRoute = (method, path, center) => {
   const key = `${method} ${path}`;
   const needApp = center ? ['app'] : [];
   const schemas = {
-    'GET /overview': querystring(range),
+    'GET /overview': querystring(range, needApp),
     'GET /app/list': querystring({}),
-    'GET /setting/detail': querystring({}),
-    'GET /alert/list': querystring(Object.assign({ status: str, ruleId: str, severity: str }, range, page)),
-    'GET /alert/detail': querystring({ id: str }, ['id']),
-    'GET /analytics/api': querystring(Object.assign({ direction: str, route: str, sort: str, limit: str }, range)),
+    'GET /setting/detail': querystring({ app: str }, needApp),
+    'GET /alert/list': querystring(Object.assign({ status: str, ruleId: str, severity: str }, range, page), needApp),
+    'GET /alert/detail': querystring({ id: str, app: str }, center ? ['id', 'app'] : ['id']),
+    'GET /analytics/api': querystring(Object.assign({ direction: str, route: str, sort: str, limit: str }, range), needApp),
     'GET /issue/list': querystring(Object.assign({ status: str, errorType: str, release: str, regression: str, keyword: str, sort: str }, range, page), needApp),
     'GET /issue/detail': querystring(Object.assign({ id: str }, range), ['id']),
     'GET /log/list': querystring(Object.assign({ keyword: str, level: str, match: str, instanceId: str, module: str, release: str }, common, range, page), needApp),
@@ -113,7 +113,7 @@ module.exports = fp(async (fastify, options) => {
     'clientConfig',
     async (req, reply) => {
       reply.header('cache-control', 'no-store');
-      return ingest.clientConfig({ clientKey: req.query.clientKey, origin: req.headers.origin });
+      return ingest.clientConfig({ clientKey: req.query.clientKey, origin: req.headers.origin, ip: req.ip });
     },
     { onRequest: cors }
   );
@@ -135,7 +135,7 @@ module.exports = fp(async (fastify, options) => {
   route('GET', '/session/detail', '会话详情', 'view', 'session', req => query.sessionDetail(req.query.sessionId));
   route('GET', '/session/timeline', '会话时间线', 'view', 'timeline', req => query.timeline(req.query));
   route('GET', '/export', '导出记录', 'sensitive', 'export', req => query.exportCsv(req.query, req));
-  route('GET', '/setting/detail', '审计设置', 'view', 'setting', () => setting.detail());
+  route('GET', '/setting/detail', '审计设置', 'view', 'setting', req => setting.detail(req.query));
   route('POST', '/setting/save', '保存审计设置', 'manage', 'setting', req => setting.save(req.body, req));
   route('POST', '/privacy/remove', '删除用户审计数据', 'manage', 'accepted', req => privacy.remove(req.body, req));
   route('GET', '/app/list', '接入应用列表', 'view', 'any', () => app.list());
@@ -187,6 +187,8 @@ module.exports = fp(async (fastify, options) => {
   route('POST', '/app/key/create', '新建上报密钥', 'manage', 'any', req => app.createKey(req.body, req));
   route('POST', '/app/key/remove', '吊销上报密钥', 'manage', 'any', req => app.removeKey(req.body, req));
 
+  let gunzipActive = 0;
+  const gunzipWait = [];
   const remote = {
     bodyLimit: 16 * 1024 * 1024,
     onRequest: [
@@ -200,13 +202,46 @@ module.exports = fp(async (fastify, options) => {
       const encoding = req.headers['content-encoding'];
       if (!encoding || encoding === 'identity') return payload;
       if (encoding !== 'gzip') throw httpError(415, '不支持的压缩格式');
-      const stream = zlib.createGunzip();
-      stream.receivedEncodedLength = 0;
-      payload.on('data', chunk => (stream.receivedEncodedLength += chunk.length));
-      payload.pipe(stream);
-      payload.on('error', err => stream.destroy(err));
-      stream.prependListener('error', err => (err.statusCode = 400));
-      return stream;
+      await new Promise(resolve => {
+        const acquire = () => {
+          if (gunzipActive < 2) {
+            gunzipActive++;
+            resolve();
+          } else gunzipWait.push(acquire);
+        };
+        acquire();
+      });
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        gunzipActive--;
+        const next = gunzipWait.shift();
+        if (next) next();
+      };
+      try {
+        const stream = zlib.createGunzip();
+        stream.receivedEncodedLength = 0;
+        let decoded = 0;
+        payload.on('data', chunk => {
+          stream.receivedEncodedLength += chunk.length;
+          if (stream.receivedEncodedLength > 4 * 1024 * 1024) stream.destroy(httpError(413, '压缩请求体过大'));
+        });
+        stream.on('data', chunk => {
+          decoded += chunk.length;
+          if (decoded > 16 * 1024 * 1024 || (stream.receivedEncodedLength > 0 && decoded > 1024 * 1024 && decoded / stream.receivedEncodedLength > 100)) {
+            stream.destroy(httpError(413, '解压后内容过大'));
+          }
+        });
+        stream.on('close', release);
+        payload.pipe(stream);
+        payload.on('error', err => stream.destroy(err));
+        stream.prependListener('error', err => (err.statusCode = err.statusCode || 400));
+        return stream;
+      } catch (err) {
+        release();
+        throw err;
+      }
     }
   };
   route('POST', '/server/ingest', '服务端批量上报', null, 'any', req => serverIngest.ingest(req.auditApp, req.body), remote);

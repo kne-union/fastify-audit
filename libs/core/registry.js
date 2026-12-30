@@ -1,6 +1,6 @@
 const crypto = require('node:crypto');
 const { tbl, shortHash } = require('./store');
-const { MINUTE, MB, createId, text, int, clamp, httpError } = require('../utils/common');
+const { MINUTE, MB, createId, text, int, clamp, httpError, Lru } = require('../utils/common');
 
 const APP_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const MAX_KEYS = 2;
@@ -27,6 +27,9 @@ const createRegistry = runtime => {
   let slot = 0;
   let used = new Map();
   const touched = new Set();
+  const misses = new Lru(5000);
+  let refreshing = null;
+  let lastRefreshFail = 0;
 
   const refresh = async () => {
     if (touched.size) {
@@ -38,7 +41,20 @@ const createRegistry = runtime => {
     apps = new Map(rows.map(row => [row.id, row]));
     byClient = new Map(rows.map(row => [row.clientKey, row]));
     byHash = new Map(keys.map(row => [row.keyHash, row]));
+    misses.clear();
     lastRefresh = Date.now();
+    lastRefreshFail = 0;
+  };
+  const refreshOnce = () => {
+    if (!refreshing) {
+      refreshing = refresh()
+        .catch(err => {
+          lastRefreshFail = Date.now();
+          throw err;
+        })
+        .finally(() => (refreshing = null));
+    }
+    return refreshing;
   };
   let lastRefresh = 0;
   // 宿主自身也登记为应用，页面沿用原来的上报方式，不必配置 clientKey
@@ -85,10 +101,16 @@ const createRegistry = runtime => {
   const lookup = async (get, value) => {
     if (runtime.state.status !== 'ready') throw httpError(503, '审计存储暂不可用');
     let found = value && get().get(value);
-    if (!found && value && Date.now() - lastRefresh > 2000) {
-      await refresh();
-      found = get().get(value);
+    if (found || !value) return found;
+    const missedAt = misses.get(value);
+    if (missedAt && Date.now() - missedAt < 2000) return undefined;
+    if (Date.now() - lastRefresh > 2000 && Date.now() - lastRefreshFail >= 1000) {
+      try {
+        await refreshOnce();
+        found = get().get(value);
+      } catch (e) {}
     }
+    if (!found) misses.set(value, Date.now());
     return found;
   };
 

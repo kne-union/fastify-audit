@@ -27,7 +27,7 @@
 | bodyInlineLimit / bodyRawLimit | number | 128KB / 2MB | 压缩后入库阈值 / 单侧原文上限。超过原文上限的 JSON 不保存 |
 | actionBufferLimit | number | `10000` | 待写入操作审计的缓冲上限，超出后丢弃新记录 |
 | removeActionsOnPrivacyDelete | boolean | `false` | 删除用户数据时是否一并删除操作审计 |
-| rateLimit | object | `{ ip: 3000, session: 600, app: 60000 }` | 每实例每分钟接收的事件数上限 |
+| rateLimit | object | `{ ip: 3000, session: 600, app: 60000 }` | 每实例每分钟接收的事件数上限。`GET /client-config` 按同一 IP 上限单独计数 |
 | clientConfig | object | `{}` | 下发给 SDK 的 `flushInterval`、`batchSize` 等 |
 | timezoneOffset | number | `8` | 按天统计使用的时区偏移（小时） |
 | exportLimit | number | `10000` | 单次导出最大行数 |
@@ -99,7 +99,7 @@
 ```javascript
 fastify.get('/internal', { config: { audit: false } }, handler); // 不采集
 
-默认不采集健康检查和接口文档。静态资源，以及 `@fastify/static`、`setNotFoundHandler` 注册的根通配路由 `/*`，按真实路径计入前端资源统计，不写入接口调用和接口性能。接口调用列表和导出默认排除已入库的 `/*` 记录；需要查看历史明细时按 `route=/*` 筛选。
+默认不采集健康检查和接口文档。静态资源，以及 `@fastify/static`、`setNotFoundHandler` 注册的根通配路由 `/*`，不写入接口调用和接口性能；资源耗时由浏览器上报。接口调用列表和导出默认排除已入库的 `/*` 记录；需要查看历史明细时按 `route=/*` 筛选。
 fastify.post('/orders', {
   config: { audit: { action: 'order.create', targetType: 'order', target: 'body.orderId', body: false } }
 }, handler);
@@ -134,7 +134,7 @@ fastify.post('/orders', {
 | 方法 | 路径 | 权限 | 说明 |
 |-----|----|----|----|
 | POST | /ingest | 公开 | SDK 批量上报，`text/plain` |
-| GET | /client-config | 公开 | SDK 远程配置 |
+| GET | /client-config | 公开 | SDK 远程配置，按 IP 限流 |
 | GET | /overview | view | 概览，支持 `app`、`env` |
 | GET | /analytics/traffic | view | 流量统计，支持 `app`、`env` |
 | GET | /event/list、/event/detail | view | 事件 |
@@ -166,7 +166,7 @@ fastify.post('/orders', {
 | /overview | apiSlow / apiAvgMs | 慢请求数 / 平均耗时（毫秒） |
 | /overview | outcomes / errorTypes | 失败结果与错误类型分布，`[{ name, value }]` |
 | /overview | apis | `errors`、`slow`、`calls` 三种排序的前 10 个接口，`[{ route, calls, errors, slow, avgMs }]`，`route` 含请求方法 |
-| /overview | frontend | 浏览器上报的前端性能：资源 `calls`、`errors`、`slow`、`avgMs`，页面均值 `pages`（`ttfb`、`fp`、`fcp`、`lcp`、`domReady`、`load`），上一周期均值 `previousPages`，按时间分段的 `trend`，按打开耗时从慢到快的应用 `byApp` 与页面 `byPage`，以及按资源地址排序的 `resources`。每天每个应用最多分别统计 1000 种页面与 1000 种资源地址，超出部分只计入总数，不进入排行；汇总写入繁忙、计数项超过 20000 个时，新出现的维度并入 `other`（`errors`、`slow`、`calls`、`size`）。`avgBytes` 为压缩后的平均文件大小，浏览器拿不到大小时为 `null` |
+| /overview | frontend | 浏览器上报的前端性能：资源 `calls`、`errors`、`slow`、`avgMs`，页面均值 `pages`（`ttfb`、`fp`、`fcp`、`lcp`、`domReady`、`load`），上一周期均值 `previousPages`，按时间分段的 `trend`，按打开耗时从慢到快的应用 `byApp` 与页面 `byPage`，以及按资源地址排序的 `resources`。每天每个应用最多分别统计 1000 种页面与 1000 种资源地址，超出部分只计入总数，不进入排行；汇总写入繁忙、计数项超过 20000 个时，新出现的维度并入 `other`（`errors`、`slow`、`calls`、`size`），无维度总量仍保留。`avgBytes` 为压缩后的平均文件大小，浏览器拿不到大小时为 `null` |
 | /overview | topIssues / activeAlerts / activeAlertCount | 高频 Issue 与正在触发的告警 |
 | /analytics/traffic/detail | parts | 某一构成项的细分，参数 `dimension`、`name`（不传表示无值）及与流量分析相同的时间、应用、环境；`value` 为该项会话数，`sessions` 为全部会话数。各维度可细分的字段见 `/analytics/traffic` 的 `breakdownParts` |
 | /analytics/traffic | breakdown | 会话按 `deviceType`、`browser`、`os`、`language`、`systemLanguage`、`region`、`source` 的分布。`language` 为 `navigator.language`，`systemLanguage` 为浏览器提供的系统语言 |
@@ -238,7 +238,7 @@ sourcemap: {
 
 ### 中心模式接口
 
-仅 `center: true` 时提供。列表、链路、导出和删除用户数据必须带 `app`，`/overview`、`/analytics/*` 与告警列表可选。其他应用的 `POST /ingest`（请求体）和 `GET /client-config`（查询参数）需带 `clientKey`。不带 `clientKey` 时记入中心自身应用，自身应用由中心启动时自动登记且不能删除。
+仅 `center: true` 时提供。列表、链路、导出、删除用户数据、概览、流量、接口性能、告警和设置都必须带 `app`。其他应用的 `POST /ingest`（请求体）和 `GET /client-config`（查询参数）需带 `clientKey`。不带 `clientKey` 时记入中心自身应用，自身应用由中心启动时自动登记且不能删除。
 
 | 方法 | 路径 | 权限 | 参数 | 说明 |
 |-----|----|----|----|----|
@@ -253,7 +253,7 @@ sourcemap: {
 - `allowedOrigins` 为空时不限制浏览器来源。
 - `rateLimit` 为每实例每分钟接收条数，默认 120000；`quotaMB` 为明细与 body 的估算配额，默认 2048，用尽后丢弃新明细，操作审计不受影响。
 
-`/server/*` 使用 `Authorization: Bearer <secret>`，请求体为 JSON，可加 `Content-Encoding: gzip`。解压后最大 16MB，单批最多 2000 条。
+`/server/*` 使用 `Authorization: Bearer <secret>`，请求体为 JSON，可加 `Content-Encoding: gzip`。压缩请求体最大 4MB，解压后最大 16MB，压缩比超过 100 时拒绝，单批最多 2000 条。
 
 ```json
 {

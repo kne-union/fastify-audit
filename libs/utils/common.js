@@ -2,8 +2,29 @@ const crypto = require('node:crypto');
 const zlib = require('node:zlib');
 const { promisify } = require('node:util');
 
-const gzip = promisify(zlib.gzip);
-const gunzip = promisify(zlib.gunzip);
+const limit = (max, fn) => {
+  let active = 0;
+  const waiters = [];
+  return (...args) =>
+    new Promise((resolve, reject) => {
+      const run = () => {
+        active++;
+        Promise.resolve()
+          .then(() => fn(...args))
+          .then(resolve, reject)
+          .finally(() => {
+            active--;
+            const next = waiters.shift();
+            if (next) next();
+          });
+      };
+      if (active < max) run();
+      else waiters.push(run);
+    });
+};
+
+const gzip = limit(2, promisify(zlib.gzip));
+const gunzip = limit(2, promisify(zlib.gunzip));
 
 const MINUTE = 60 * 1000;
 const HOUR = 60 * MINUTE;

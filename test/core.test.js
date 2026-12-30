@@ -29,6 +29,36 @@ describe('核心组件', function () {
     await q.flush();
     assert.equal(q.breakerOpen(), true);
     assert.equal(q.stats.failed, 1);
+    assert.equal(q.push('normal', {}, 1), false);
+    assert.equal(q.push('critical', {}, 1), true);
+  });
+
+  it('熔断后丢弃已排队条目时计入 body', async () => {
+    const q = createQueue({
+      maxBytes: 1e6,
+      maxItems: 10,
+      batchSize: 1,
+      retries: 0,
+      breakerThreshold: 1,
+      handler: async () => Promise.reject(new Error('x')),
+      onShed: i => (i.shed = true)
+    });
+    const first = {};
+    const queued = {};
+    q.push('normal', first, 100, 50);
+    q.push('normal', queued, 100, 50);
+    await q.flush();
+    assert.equal(q.breakerOpen(), true);
+    assert.equal(queued.shed, true);
+    assert.equal(q.stats.dropped.body, 1);
+    assert.equal(q.stats.dropped.normal, 2);
+  });
+
+  it('脱敏超出预算时截断', () => {
+    const r = createRedactor();
+    const big = { list: Array.from({ length: 3000 }, (_, i) => `item-${i}-xxxxxxxx`) };
+    const out = r.redactObject(big);
+    assert.equal(out.list[out.list.length - 1], '[REDACTED]');
   });
 
   it('脱敏', () => {
