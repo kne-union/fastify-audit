@@ -19,7 +19,12 @@ module.exports = fp(async (fastify, options) => {
     return changes;
   };
 
-  const detail = async () => {
+  const detail = async query => {
+    if (query && options.center) {
+      const app = text(query.app, 64);
+      if (!app) throw httpError(400, 'app 不能为空');
+      if (app !== options.app && !(await store.findById('application', app))) throw httpError(404, '应用不存在');
+    }
     const ready = runtime.state.status === 'ready';
     if (ready && Date.now() - measuredAt > MINUTE) {
       await store.loadSegments();

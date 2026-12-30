@@ -24,10 +24,11 @@ module.exports = fp(async (fastify, options) => {
 
   // 每分钟事件数限流
   const allow = (key, cost, max) => {
-    const used = (counters.get(key) || 0) + cost;
-    if (used > max) return false;
-    if (counters.size > 100000) return false;
-    counters.set(key, used);
+    const current = counters.get(key) || 0;
+    if (current + cost > max) return false;
+    // 表满后只拒绝新键，已有键继续按各自额度计数
+    if (!counters.has(key) && counters.size >= 100000) return false;
+    counters.set(key, current + cost);
     return true;
   };
 
@@ -101,22 +102,24 @@ module.exports = fp(async (fastify, options) => {
     const now = Date.now();
     ip = text(normalizeIp(ip), 64);
     ua = str(ua, 512);
-    const scope = registry ? await registry.byClientKey(batch.clientKey, origin || '') : null;
-    const app = scope ? scope.id : known(batch.app, options.app, options.allowedApps);
-    const env = scope ? scope.env : known(batch.env, options.env, options.allowedEnvs);
     const slot = Math.floor(now / MINUTE);
     if (slot !== currentSlot) {
       currentSlot = slot;
       counters = new Map();
     }
+    const cost = Math.max(1, total);
+    // 先按 IP 限流，避免随机 clientKey 在查库前打满刷新
+    if (!allow(`i:${ip}`, cost, limits.ip)) throw httpError(429, '上报过于频繁');
+    const scope = registry ? await registry.byClientKey(batch.clientKey, origin || '') : null;
+    const app = scope ? scope.id : known(batch.app, options.app, options.allowedApps);
+    const env = scope ? scope.env : known(batch.env, options.env, options.allowedEnvs);
     const bounded = (group, value, max) => boundedIn(app, group, value, max);
     if (Math.floor(now / DAY) !== day) {
       day = Math.floor(now / DAY);
       cardinals = {};
     }
-    const cost = Math.max(1, total);
     const batchSession = sessionOf(scope, batch.sessionId);
-    if (!allow(`i:${ip}`, cost, limits.ip) || !allow(`s:${batchSession}`, cost, limits.session) || (!scope && !allow(`a:${app}`, cost, limits.app))) throw httpError(429, '上报过于频繁');
+    if (!allow(`s:${batchSession}`, cost, limits.session) || (!scope && !allow(`a:${app}`, cost, limits.app))) throw httpError(429, '上报过于频繁');
     if (scope) registry.consume(scope, cost);
     if (runtime.state.status === 'degraded') throw httpError(503, '审计存储暂不可用');
 
@@ -162,7 +165,8 @@ module.exports = fp(async (fastify, options) => {
         rejected++;
         continue;
       }
-      const sessionId = isValidId(event.sessionId) && event.sessionId !== batch.sessionId ? sessionOf(scope, event.sessionId) : batchSession;
+      const rawSessionId = isValidId(event.sessionId) && event.sessionId !== batch.sessionId ? event.sessionId : batch.sessionId;
+      const sessionId = sessionOf(scope, rawSessionId);
       const dedupe = scope ? `${app}:${event.eventId}` : event.eventId;
       if (event.type === 'presence') {
         runtime.touch(sessionId, batch.visitorId);
@@ -215,8 +219,8 @@ module.exports = fp(async (fastify, options) => {
         }
         metric = 'error';
       } else if (event.type === 'perf') {
-        // 性能单独采样，未命中的会话不计数也不存明细；SDK 按配置不上报，这里兜底
-        if (!perfSampled(sessionId, runtime.config.perfSampleRate)) {
+        // 性能单独采样，未命中的会话不计数也不存明细；用原始会话 ID，避免中心散列后再采一次
+        if (!perfSampled(rawSessionId, runtime.config.perfSampleRate)) {
           accepted++;
           continue;
         }
@@ -253,6 +257,9 @@ module.exports = fp(async (fastify, options) => {
             items
           };
           runtime.countClientResources(payload, { app, env, time: occurredAt });
+        } else {
+          rejected++;
+          continue;
         }
       } else if (event.type === 'client_api') {
         const method = (str(data.method, 10) || 'GET').toUpperCase();
@@ -314,7 +321,14 @@ module.exports = fp(async (fastify, options) => {
     return { accepted, rejected, resetSession: await runtime.isConflicted(batchSession) };
   };
 
-  const clientConfig = async ({ clientKey, origin } = {}) => {
+  const clientConfig = async ({ clientKey, origin, ip } = {}) => {
+    const slot = Math.floor(Date.now() / MINUTE);
+    if (slot !== currentSlot) {
+      currentSlot = slot;
+      counters = new Map();
+    }
+    // 配置接口公开，先按 IP 限流，避免随机 clientKey 反复查注册表
+    if (!allow(`c:${text(normalizeIp(ip), 64)}`, 1, limits.ip)) throw httpError(429, '请求过于频繁');
     const result = Object.assign({ flushInterval: 5000, batchSize: 20, presenceInterval: MINUTE, sessionTimeout: 30 * MINUTE, configInterval: 5 * MINUTE }, options.clientConfig, {
       enabled: !!(runtime.config.enabled && runtime.config.clientEnabled),
       sampleRate: runtime.config.clientSampleRate,

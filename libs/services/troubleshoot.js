@@ -232,7 +232,7 @@ module.exports = fp(async (fastify, options) => {
       const kept = runtime.config.retentionDays.rollup * DAY;
       const range = parseRange(query, { max: Math.max(90 * DAY, runtime.limits.retentionCeiling.rollup * DAY) });
       const g = grid(range);
-      const app = text(query.app, 128);
+      const app = scope(query.app);
       const env = text(query.env, 128);
       const where = scopeSql(app, env);
       const route = text(query.route, 200);
@@ -442,13 +442,19 @@ module.exports = fp(async (fastify, options) => {
       limitQuery(async () => {
         const limit = parseLimit(query.limit);
         const eq = Object.fromEntries(['app', 'env', 'status', 'ruleId', 'severity'].map(k => [k, text(query[k], 128)]));
+        if (options.center) eq.app = required(query.app, 'app');
         const ranged = query.from || query.to ? parseRange(query) : {};
         const rows = await store.list('alert', Object.assign({ eq, timeField: 'firedAt', cursor: decodeCursor(query.cursor) }, ranged), limit + 1);
         const result = page(rows, limit, 'firedAt');
         result.pageData = result.pageData.map(presentAlert);
         return result;
       }),
-    detail: query => limitQuery(async () => presentAlert(await load('alert', body(query).id, '告警'))),
+    detail: query =>
+      limitQuery(async () => {
+        const row = await load('alert', body(query).id, '告警');
+        if (options.center && row.app !== required(query.app, 'app')) throw httpError(404, '告警不存在');
+        return presentAlert(row);
+      }),
     evaluate: now => engine.evaluateAll(now)
   };
 });

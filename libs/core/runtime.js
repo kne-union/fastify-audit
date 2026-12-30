@@ -115,7 +115,7 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
   const warn = (err, message) => log.warn({ err: { message: err && err.message } }, `[audit] ${message}`);
 
   // ---------- 配置 ----------
-  const policyCache = new Map();
+  const policyCache = new Lru(5000);
   const applyConfig = next => {
     overrides = sanitize(limits, next || {});
     config = resolve(limits, overrides);
@@ -189,9 +189,9 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
     const key = `${bucket}|${app}|${env}|${metric}|${dim}`;
     const found = counters.get(key);
     if (found) found.value += value;
-    else if (counters.size < 20000) counters.set(key, { id: shortHash(key), app, env, metric, dim, bucket, value });
-    // 计数项过多时并入 other，避免静默丢数
-    else if (dim && dim !== 'other') countHourly(metric, { app, env, dim: 'other', time, value });
+    // 无维度总量和 other 即使超过上限也保留，避免静默丢数
+    else if (counters.size < 20000 || !dim || dim === 'other') counters.set(key, { id: shortHash(key), app, env, metric, dim, bucket, value });
+    else countHourly(metric, { app, env, dim: 'other', time, value });
   };
   const countStats = (call, { app = base.app, env = base.env, time }) => stats.countCall(call, { app, env, time });
   // 接口调用按总量、结果和路由计数，不受明细采样影响
@@ -796,7 +796,6 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
           skipReason: resource ? 'resource' : !config.bodyEnabled ? (bodyAllowed ? 'disabled' : 'no_dedicated_db') : denied ? 'sensitive_route' : null
         };
       }
-      if (policyCache.size > 5000) policyCache.clear();
       policyCache.set(key, policy);
     }
     return policy;
@@ -814,7 +813,13 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
       if (Buffer.isBuffer(body)) return TEXTY.test(contentType) ? Object.assign(snapshotPart(body, contentType, true), { headers }) : { size: body.length, headers, skip: 'binary' };
       if (typeof body === 'object') {
         if (length > options.bodyRawLimit) return { size: length, headers, skip: 'too_large' };
-        return Object.assign(snapshotPart(JSON.stringify(body), 'application/json', true), { headers });
+        const serialized = JSON.stringify(body);
+        // chunked 请求可能没有 content-length，序列化后再按实际大小判断
+        if (!length) {
+          const size = Buffer.byteLength(serialized);
+          if (size > options.bodyRawLimit) return { size, headers, skip: 'too_large' };
+        }
+        return Object.assign(snapshotPart(serialized, 'application/json', true), { headers });
       }
       return Object.assign(snapshotPart(String(body), contentType || 'text/plain', true), { headers });
     },
@@ -1102,7 +1107,18 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
 
   // ---------- 操作审计 ----------
   let actionBuffer = [];
+  let actionBytes = 0;
   let actionRunning = null;
+  const ACTION_BUFFER_BYTES = 8 * MB;
+  const ACTION_FIELD = 8000;
+  const clipAction = row => {
+    ['changes', 'payload'].forEach(key => {
+      if (row[key] == null) return;
+      if (JSON.stringify(row[key]).length > ACTION_FIELD) row[key] = { truncated: true };
+    });
+    return row;
+  };
+  const actionSize = row => JSON.stringify(row).length;
   const viewCache = new Lru(2000);
 
   const buildAction = input => {
@@ -1141,6 +1157,7 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
       try {
         while (actionBuffer.length) {
           const rows = actionBuffer.splice(0, 200);
+          rows.forEach(row => (actionBytes -= actionSize(row)));
           try {
             if (reporter) await reporter.send(reporter.newBatch({ actions: rows }));
             else await store.insert('action', store.tables.action, rows);
@@ -1152,6 +1169,7 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
             }
             // 操作审计持续重试
             actionBuffer = rows.concat(actionBuffer).slice(0, options.actionBufferLimit);
+            actionBytes = actionBuffer.reduce((sum, row) => sum + actionSize(row), 0);
             warn(err, '操作审计写入失败，稍后重试');
             return;
           }
@@ -1165,12 +1183,15 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
 
   // 一律异步写入，不阻塞业务，也不参与业务事务
   const pushAction = row => {
-    if (actionBuffer.length >= options.actionBufferLimit) {
+    clipAction(row);
+    const size = actionSize(row);
+    if (actionBuffer.length >= options.actionBufferLimit || actionBytes + size > ACTION_BUFFER_BYTES) {
       warn(new Error('action buffer full'), `操作审计缓冲已满，丢弃: ${row.action}`);
       queue.stats.dropped.critical++;
       return null;
     }
     actionBuffer.push(row);
+    actionBytes += size;
     if (!reporter && !actionRunning) setImmediate(flushActions);
     return row;
   };

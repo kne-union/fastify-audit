@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 const zlib = require('node:zlib');
 const Fastify = require('fastify');
 const audit = require('..');
@@ -71,7 +72,13 @@ describe('独立审计中心与远程上报', function () {
     assert.equal((await center.api(`/api-call/body?id=${ca.id}`)).data.request.body.password, '[REDACTED]');
     assert.equal((await center.api(`/trace/detail?app=a&traceId=${traceId}`)).data.apiCalls.length, 1);
     assert.equal((await center.api('/overview?app=a')).data.apiCalls, 1);
-    assert.equal((await center.api('/overview')).data.apiCalls, 2);
+    assert.equal((await center.api('/overview?app=b')).data.apiCalls, 1);
+    assert.equal((await center.api('/overview')).statusCode, 400);
+    assert.equal((await center.api('/analytics/api')).statusCode, 400);
+    assert.equal((await center.api('/alert/list')).statusCode, 400);
+    assert.equal((await center.api('/setting/detail')).statusCode, 400);
+    assert.equal((await center.api('/setting/detail?app=a')).statusCode, 200);
+    assert.equal((await center.api('/analytics/traffic')).statusCode, 400);
     assert.ok((await center.api('/app/list')).data.pageData.find(item => item.app === 'a').usedBytes > 0);
 
     await center.api('/privacy/remove', { app: 'a', actorId: 'u1' });
@@ -109,6 +116,34 @@ describe('独立审计中心与远程上报', function () {
     assert.equal((await center.api('/event/list?app=web&env=prod')).data.pageData.length, (await center.api('/event/list?app=web')).data.pageData.length);
     assert.equal((await center.api('/event/list?app=web&env=other')).data.pageData.length, 0);
     assert.equal((await center.api('/session/list?app=web&env=other')).data.pageData.length, 0);
+  });
+
+  it('中心模式按原始会话采样前端性能', async () => {
+    const { app } = await register('web', { allowedOrigins: ['https://web.com'] });
+    const ratio = value => parseInt(value.slice(0, 8), 16) / 0x100000000;
+    const scoped = sessionId => crypto.createHash('md5').update(`web:${sessionId}`).digest('hex');
+    let sessionId;
+    for (let i = 0; i < 400 && !sessionId; i++) {
+      const candidate = id();
+      if (ratio(candidate) < 0.5 && ratio(scoped(candidate)) >= 0.5) sessionId = candidate;
+    }
+    assert.ok(sessionId);
+    await center.api('/setting/save', { perfSampleRate: 0.5 });
+    const res = await center.inject({
+      method: 'POST',
+      url: `${PREFIX}/ingest`,
+      headers: { origin: 'https://web.com', 'user-agent': 'Mozilla/5.0 Chrome/130.0 Safari/537.36', 'content-type': 'text/plain;charset=UTF-8' },
+      payload: JSON.stringify({
+        clientKey: app.clientKey,
+        visitorId: id(),
+        sessionId,
+        events: [{ eventId: id(), type: 'perf', name: 'navigation', occurredAt: Date.now(), pageUrl: 'https://web.com/', route: '/home', payload: { lcp: 800, load: 1200 } }]
+      })
+    });
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.json().accepted, 1);
+    await center.flush();
+    assert.equal((await center.api('/overview?app=web')).data.frontend.pages.samples, 1);
   });
 
   it('配额用尽后丢弃明细', async () => {
@@ -160,6 +195,30 @@ describe('独立审计中心与远程上报', function () {
     for (const segment of runtime.store.getSegments()) await runtime.store.dropSegment(segment, 'test');
     await runtime.loadUsage();
     assert.equal(runtime.appUsage('c'), 0);
+  });
+
+  it('注册表刷新失败后冷却 1 秒', async () => {
+    const store = center.audit.runtime.store;
+    const orig = store.rawList.bind(store);
+    let calls = 0;
+    store.rawList = async (...args) => {
+      calls += 1;
+      throw new Error('down');
+    };
+    try {
+      await new Promise(r => setTimeout(r, 2100));
+      const ctx = () => ({ visitorId: id(), sessionId: id() });
+      assert.equal((await center.send([{}], { ...ctx(), clientKey: 'pub_miss_a' })).statusCode, 401);
+      const afterFirst = calls;
+      assert.ok(afterFirst >= 2);
+      assert.equal((await center.send([{}], { ...ctx(), clientKey: 'pub_miss_b' })).statusCode, 401);
+      assert.equal(calls, afterFirst);
+      await new Promise(r => setTimeout(r, 1100));
+      assert.equal((await center.send([{}], { ...ctx(), clientKey: 'pub_miss_c' })).statusCode, 401);
+      assert.ok(calls > afterFirst);
+    } finally {
+      store.rawList = orig;
+    }
   });
 
   it('中心不可达时不影响业务', async () => {

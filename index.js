@@ -213,8 +213,8 @@ const plugin = fp(
     let attempts = 0;
     const init = async () => {
       try {
-        if (mode === 'dedicated' && !store.isPg) {
-          await instance.query('PRAGMA auto_vacuum = INCREMENTAL');
+        if (!store.isPg) {
+          if (mode === 'dedicated') await instance.query('PRAGMA auto_vacuum = INCREMENTAL');
           await instance.query('PRAGMA busy_timeout = 5000');
         }
         for (const model of Object.values(models)) {

@@ -292,6 +292,30 @@ describe('@kne/fastify-audit', function () {
       assert.ok(app.audit.runtime.health().paused.includes('perf'));
     });
 
+    it('未知性能事件拒绝单条，计数满额后仍保留总量', async () => {
+      await setup();
+      const ctx = { visitorId: id(), sessionId: id() };
+      const bad = await app.send(
+        [
+          { type: 'perf', name: 'unknown', payload: { lcp: 1 } },
+          { type: 'track', name: 'pageview' }
+        ],
+        ctx
+      );
+      assert.equal(bad.statusCode, 200);
+      assert.equal(bad.data.accepted, 1);
+      assert.equal(bad.data.rejected, 1);
+
+      const runtime = app.audit.runtime;
+      const time = Date.now();
+      for (let i = 0; i < 20000; i++) runtime.countHourly('api_route', { app: 'demo', env: 'test', dim: `GET /r/${i}`, time, value: 1 });
+      runtime.count('nav', { app: 'demo', env: 'test', time, value: 1 });
+      runtime.count('api_route', { app: 'demo', env: 'test', dim: 'GET /overflow', time, value: 1 });
+      await app.flush();
+      const overview = (await app.api('/overview')).data;
+      assert.equal(overview.frontend.pages.samples, 1);
+    });
+
     it('敏感路由不记 body，错误计入统计', async () => {
       await setup({ config: { apiSampleRate: 0 } });
       await app.inject({ method: 'POST', url: '/api/login', payload: { a: 1 } });
@@ -346,6 +370,28 @@ describe('@kne/fastify-audit', function () {
       await app.flush();
       const [call] = (await app.api('/api-call/list')).data.pageData;
       assert.equal(call.bodyReason, 'no_dedicated_db');
+    });
+
+    it('大 content-length 不触发 JSON.stringify', async () => {
+      await setup({ bodyRawLimit: 32 });
+      const body = {
+        blob: 'x'.repeat(64),
+        toJSON() {
+          throw new Error('stringify');
+        }
+      };
+      const skipped = app.audit.runtime.sink.snapshotRequest({
+        headers: { 'content-type': 'application/json', 'content-length': '100' },
+        body
+      });
+      assert.equal(skipped.skip, 'too_large');
+      assert.equal(skipped.size, 100);
+      const chunked = app.audit.runtime.sink.snapshotRequest({
+        headers: { 'content-type': 'application/json' },
+        body: { blob: 'x'.repeat(64) }
+      });
+      assert.equal(chunked.skip, 'too_large');
+      assert.ok(chunked.size > 32);
     });
 
     it('大 body 写入对象存储并随分段清理', async () => {
@@ -515,6 +561,11 @@ describe('@kne/fastify-audit', function () {
       assert.equal((await app.send([{}], { ...ctx, ua: 'Googlebot/2.1' })).data.rejected, 1);
       assert.equal((await app.send([{}], ctx)).statusCode, 200);
       assert.equal((await app.send([{}], ctx)).statusCode, 429);
+      await app.close();
+      await setup({ rateLimit: { ip: 2 } });
+      assert.equal((await app.api('/client-config')).statusCode, 200);
+      assert.equal((await app.api('/client-config')).statusCode, 200);
+      assert.equal((await app.api('/client-config')).statusCode, 429);
       assert.equal((await app.send([{}], {})).statusCode, 400);
       assert.equal((await app.api('/event/list?cursor=bad')).statusCode, 400);
       assert.equal((await app.api('/event/detail?id=none')).statusCode, 404);
