@@ -19,12 +19,9 @@ const { MINUTE, HOUR, DAY, MB, gzip, createId, createTraceId, hashRatio, text, n
 
 const REQUEST_HEADERS = ['content-type', 'content-length', 'accept-language', 'origin', 'referer'];
 const RESPONSE_HEADERS = ['content-type', 'content-length', 'location'];
-const SKIP = [
-  /^\/(health|healthz|ready|livez|readyz|ping|favicon\.ico)$/,
-  /^\/(documentation|docs|swagger)(\/|$)/,
-  /(openapi|open-api|api-docs|swagger)[\w-]*\.json$/,
-  /\.(js|mjs|css|map|png|jpe?g|gif|svg|ico|webp|woff2?|ttf|mp4|mp3|webm|html)$/i
-];
+const { pathOf, isResourceRequest } = require('../utils/resource');
+const SKIP = [/^\/(health|healthz|ready|livez|readyz|ping)$/, /^\/(documentation|docs|swagger)(\/|$)/, /(openapi|open-api|api-docs|swagger)[\w-]*\.json$/];
+const requestPath = request => pathOf(request && request.url);
 const TEXTY = /json|text\/plain|x-www-form-urlencoded|xml|graphql/i;
 
 const defaultResolveActor = request => {
@@ -97,7 +94,7 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
   let overrides = {};
   let config = resolve(limits);
   let redactor = createRedactor();
-  const spans = mode === 'dedicated' ? { body: 6 * HOUR, log: DAY, light: DAY } : { body: DAY, log: DAY, light: 7 * DAY };
+  const spans = mode === 'dedicated' ? { body: 6 * HOUR, log: DAY, light: DAY, perf: DAY } : { body: DAY, log: DAY, light: 7 * DAY, perf: 7 * DAY };
   const owner = text(`${options.instanceId}:${createTraceId().slice(0, 8)}`, 128);
   const geo = createGeoResolver(options.geo, log);
   const storage = createStorage(options.storage, store || { tables: {} });
@@ -147,10 +144,12 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
     if (kind === 'api_body') return (category === 'e' ? r.bodyError : r.body) * DAY;
     if (kind === 'log') return (category === 'e' ? r.logError : r.log) * DAY;
     if (kind === 'api_call') return (category === 'n' ? r.apiCall : r.apiCallKept) * DAY;
+    // 性能明细量大且概览只读汇总，单独按更短的保留期清理
+    if (kind === 'event' && category === 'p') return r.perfEvent * DAY;
     return r.event * DAY;
   };
-  const capacityOf = kind => (kind === 'api_body' ? 'body' : kind === 'log' ? 'log' : 'light');
-  const spanOf = kind => spans[capacityOf(kind)];
+  const capacityOf = (kind, category) => (kind === 'api_body' ? 'body' : kind === 'log' ? 'log' : kind === 'event' && category === 'p' ? 'perf' : 'light');
+  const spanOf = kind => spans[kind === 'api_body' ? 'body' : kind === 'log' ? 'log' : 'light'];
   const rangeOf = (kind, time) => {
     const span = spanOf(kind);
     const start = Math.floor(time / span) * span;
@@ -191,6 +190,8 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
     const found = counters.get(key);
     if (found) found.value += value;
     else if (counters.size < 20000) counters.set(key, { id: shortHash(key), app, env, metric, dim, bucket, value });
+    // 计数项过多时并入 other，避免静默丢数
+    else if (dim && dim !== 'other') countHourly(metric, { app, env, dim: 'other', time, value });
   };
   const countStats = (call, { app = base.app, env = base.env, time }) => stats.countCall(call, { app, env, time });
   // 接口调用按总量、结果和路由计数，不受明细采样影响
@@ -205,6 +206,73 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
     count('api_error', at);
     count('api_outcome', Object.assign({ dim: outcome }, at));
     count('api_route_error', Object.assign({ dim }, at));
+  };
+  // 静态资源与页面回退按真实路径单独计数，不写入接口性能
+  const countResource = ({ path, outcome, slow, durationMs, bytes }, at = {}) => {
+    const dim = text(path || 'unknown', 200);
+    count('res', at);
+    count('res_route', Object.assign({ dim }, at));
+    if (durationMs > 0) count('res_route_ms', Object.assign({ dim, value: Math.round(durationMs) }, at));
+    if (slow) count('res_route_slow', Object.assign({ dim }, at));
+    // 大小未知的请求不计入样本，避免拉低平均值
+    if (bytes > 0) {
+      count('res_route_bytes', Object.assign({ dim, value: bytes }, at));
+      count('res_route_bytes_n', Object.assign({ dim }, at));
+    }
+    if (outcome === 'success') return;
+    count('res_error', at);
+    count('res_route_error', Object.assign({ dim }, at));
+  };
+  const PAGE_METRICS = [
+    ['ttfb', 'nav_ttfb'],
+    ['fp', 'nav_fp'],
+    ['fcp', 'nav_fcp'],
+    ['lcp', 'nav_lcp'],
+    ['domReady', 'nav_dom'],
+    ['load', 'nav_load']
+  ];
+  const PAGE_ROUTE_KEYS = ['ttfb', 'fcp', 'lcp', 'load'];
+  const countPage = (payload, { route, ...at } = {}) => {
+    const dim = text(route || '/', 200);
+    count('nav', at);
+    count('nav_route', Object.assign({ dim }, at));
+    PAGE_METRICS.forEach(([key, metric]) => {
+      const value = payload && payload[key];
+      if (typeof value !== 'number' || !Number.isFinite(value)) return;
+      count(metric, Object.assign({ value: Math.round(value) }, at));
+      count(`${metric}_n`, at);
+      if (!PAGE_ROUTE_KEYS.includes(key)) return;
+      count(`nav_route_${key}`, Object.assign({ dim, value: Math.round(value) }, at));
+      count(`nav_route_${key}_n`, Object.assign({ dim }, at));
+    });
+  };
+  const countClientResources = (payload, at = {}) => {
+    const items = Array.isArray(payload && payload.items) ? payload.items : [];
+    items.forEach(item => {
+      if (!item || typeof item !== 'object') return;
+      const durationMs = Math.max(0, Math.round(Number(item.durationMs) || 0));
+      const failed = item.failed === true;
+      countResource(
+        {
+          path: item.url,
+          outcome: failed ? 'client_error' : 'success',
+          slow: durationMs >= config.slowThresholdMs,
+          durationMs,
+          bytes: item.bytes
+        },
+        at
+      );
+    });
+    const counted = items.length;
+    const calls = Math.max(counted, Math.round(Number(payload && payload.calls) || 0));
+    const extra = calls - counted;
+    if (extra > 0) count('res', Object.assign({ value: extra }, at));
+    const errors = Math.max(0, Math.round(Number(payload && payload.errors) || 0));
+    const countedErrors = items.filter(item => item && item.failed === true).length;
+    if (errors > countedErrors) count('res_error', Object.assign({ value: errors - countedErrors }, at));
+    const durationMs = Math.max(0, Math.round(Number(payload && payload.durationMs) || 0));
+    const countedMs = items.reduce((sum, item) => sum + Math.max(0, Math.round(Number(item && item.durationMs) || 0)), 0);
+    if (durationMs > countedMs) count('res_route_ms', Object.assign({ dim: 'other', value: durationMs - countedMs }, at));
   };
   const countError = (errorType, at) => {
     count('error', at);
@@ -576,7 +644,7 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
       if (item.kind === 'event') {
         const ctx = item.row._session;
         if (ctx && item.ip) Object.assign(ctx, await geo.lookup(item.ip));
-        if (state.paused.has('light') || overQuota(item.row.app)) queue.stats.dropped.normal++;
+        if (state.paused.has(item.row.type === 'perf' ? 'perf' : 'light') || overQuota(item.row.app)) queue.stats.dropped.normal++;
         else events.push(item.row);
         continue;
       }
@@ -608,7 +676,7 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
     }
     await writeSegmented(
       'event',
-      kept.map(row => ({ category: 'n', row }))
+      kept.map(row => ({ category: row.type === 'perf' ? 'p' : 'n', row }))
     );
     await writeSegmented('log', logRows);
     state.failing = false;
@@ -701,26 +769,31 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
     const routeOptions = request.routeOptions || {};
     const route = routeOptions.url;
     if (!route) return null;
-    const key = `${method} ${route}`;
+    const path = requestPath(request);
+    // 通配路由的真实路径各不相同，不能只按路由模板缓存
+    const key = route.includes('*') ? `${method} ${route} ${path}` : `${method} ${route}`;
     let policy = policyCache.get(key);
     if (policy === undefined) {
       policy = null;
       const declared = routeOptions.config && routeOptions.config.audit;
+      const resource = isResourceRequest(route, path) && !(declared && declared.action);
+      const skipped = !resource && SKIP.some(rule => rule.test(route) || rule.test(path));
       if (
         !(!reporter && route === options.prefix) &&
         !(!reporter && route.startsWith(`${options.prefix}/`)) &&
         !(options.skipRoutes && matchRoute(route, options.skipRoutes)) &&
-        (declared || !SKIP.some(r => r.test(route))) &&
+        (declared || resource || !skipped) &&
         !matchRoute(route, config.excludeRoutes)
       ) {
         const denied = redactor.isDeniedRoute(route) || matchRoute(route, options.bodyDenyRoutes || []) || (declared && declared.body === false);
-        const countOnly = matchRoute(route, config.countOnlyRoutes);
+        const countOnly = resource || matchRoute(route, config.countOnlyRoutes);
         policy = {
           route,
+          resource,
           countOnly,
-          action: declared && declared.action ? declared : matchAction(method, route),
-          body: config.bodyEnabled && !denied && !countOnly,
-          skipReason: !config.bodyEnabled ? (bodyAllowed ? 'disabled' : 'no_dedicated_db') : denied ? 'sensitive_route' : null
+          action: resource ? null : declared && declared.action ? declared : matchAction(method, route),
+          body: !resource && config.bodyEnabled && !denied && !countOnly,
+          skipReason: resource ? 'resource' : !config.bodyEnabled ? (bodyAllowed ? 'disabled' : 'no_dedicated_db') : denied ? 'sensitive_route' : null
         };
       }
       if (policyCache.size > 5000) policyCache.clear();
@@ -770,6 +843,8 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
       else if (parsed && parsed.failed) outcome = 'biz_error';
       const failed = outcome !== 'success';
       const slow = durationMs >= config.slowThresholdMs;
+
+      if (policy.resource) return;
 
       countCall({ method: request.method, route: policy.route, outcome, slow, durationMs }, { time: startedAt });
 
@@ -1168,11 +1243,11 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
   const measureRollups = async () => (await Promise.all(['rollup', 'rollup_minute', 'api_stat'].map(kind => store.measureTable(kind === 'api_stat' ? kind : 'rollup', store.tables[kind])))).reduce((a, b) => a + b, 0);
 
   const measure = async () => {
-    const usage = { body: 0, log: 0, light: 0, rollup: 0, sourcemap: 0 };
+    const usage = { body: 0, log: 0, light: 0, perf: 0, rollup: 0, sourcemap: 0 };
     for (const segment of store.getSegments()) {
       if (segment.droppedAt) continue;
       segment.bytes = await store.measureTable(segment.kind, segment.id).catch(() => 0);
-      usage[capacityOf(segment.kind)] += segment.bytes;
+      usage[capacityOf(segment.kind, segment.category)] += segment.bytes;
     }
     usage.rollup = await measureRollups();
     const objects = await storage.usage(['body', 'body-error']);
@@ -1205,7 +1280,7 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
           const rank = s => (s.category === 'e' ? 2 : s.category === 'k' ? 1 : 0);
           const victims = store
             .getSegments()
-            .filter(s => !s.droppedAt && capacityOf(s.kind) === category && s.endAt <= now)
+            .filter(s => !s.droppedAt && capacityOf(s.kind, s.category) === category && s.endAt <= now)
             .sort((a, b) => (rank(a) === 2) - (rank(b) === 2) || a.endAt - b.endAt || rank(a) - rank(b));
           for (const segment of victims) {
             if (used <= limitBytes) break;
@@ -1283,7 +1358,7 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
         }
         // 预建下一段
         for (const [kind, categories] of [
-          ['event', ['n']],
+          ['event', ['n', 'p']],
           ['api_call', ['n', 'k', 'e']],
           ['api_body', config.bodyEnabled ? ['n', 'e'] : []],
           ['log', config.logEnabled ? ['n', 'e'] : []]
@@ -1525,6 +1600,9 @@ const createRuntime = ({ fastify, options, store, mode, reporter }) => {
     count,
     countHourly,
     countCall,
+    countResource,
+    countPage,
+    countClientResources,
     countError,
     addEvent: (event, ip) => queue.push(event.type === 'error' ? 'critical' : 'normal', { kind: 'event', row: event, ip }, 600 + (event._size || 0)),
     touch: (sessionId, visitorId) => presence.size < 50000 && presence.set(sessionId, { visitorId, time: Date.now() }),
@@ -1556,7 +1634,7 @@ const readPath = (source, path) =>
     .split('.')
     .reduce((value, key) => (value == null ? undefined : value[key]), source);
 
-module.exports = { createRuntime, ACTION_TEMPLATES, REQUEST_HEADERS, RESPONSE_HEADERS, normalizeActor };
+module.exports = { createRuntime, ACTION_TEMPLATES, REQUEST_HEADERS, RESPONSE_HEADERS, normalizeActor, isResourceRequest };
 
 function pick({ country, province, city }) {
   return { country, province, city };

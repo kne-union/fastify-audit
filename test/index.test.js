@@ -151,6 +151,147 @@ describe('@kne/fastify-audit', function () {
       assert.equal(views[0].count, 2);
     });
 
+    it('前端资源请求单独统计，不进入接口调用', async () => {
+      await setup({
+        routes: instance => {
+          instance.get('/*', async () => 'page');
+          instance.get('/api/files/*', async () => 'file');
+        }
+      });
+      await app.inject('/');
+      await app.inject('/index.html');
+      await app.inject('/dashboard/settings');
+      await app.inject('/api/files/app.js');
+      await app.inject('/api/files/report');
+      await app.inject({ method: 'POST', url: '/api/orders/3', payload: { a: 1 } });
+      await app.flush();
+      const list = (await app.api('/api-call/list')).data.pageData;
+      assert.deepEqual(list.map(item => item.route).sort(), ['/api/files/*', '/api/orders/:id']);
+      assert.equal(list.find(item => item.route === '/api/files/*').path, '/api/files/report');
+      const overview = (await app.api('/overview')).data;
+      assert.equal(overview.apiCalls, 2);
+      assert.equal(overview.frontend.calls, 0);
+      assert.equal(overview.apis.calls.some(item => item.route === 'GET /*'), false);
+      assert.equal((await app.api('/analytics/api')).data.calls, 2);
+
+      const ctx = { visitorId: id(), sessionId: id() };
+      await app.send(
+        [
+          { type: 'perf', name: 'navigation', route: '/slow', payload: { ttfb: 100, fcp: 900, lcp: 5000, load: 6000 } },
+          { type: 'perf', name: 'navigation', route: '/orders/12', payload: { ttfb: 40, fp: 90, fcp: 120, lcp: 300, domReady: 180, load: 420 } },
+          {
+            type: 'perf',
+            name: 'resources',
+            payload: {
+              calls: 3,
+              errors: 1,
+              slow: 1,
+              durationMs: 4200,
+              items: [
+                { url: 'https://cdn.example.com/app.js?v=1', durationMs: 80, bytes: 20480, failed: false },
+                { url: 'https://cdn.example.com/app.css', durationMs: 4000, bytes: 0, failed: false },
+                { url: 'https://cdn.example.com/missing.png', durationMs: 0, failed: true }
+              ]
+            }
+          }
+        ],
+        ctx
+      );
+      await app.flush();
+      const reported = (await app.api('/overview')).data.frontend;
+      assert.equal(reported.calls, 3);
+      assert.equal(reported.errors, 1);
+      assert.equal(reported.slow, 1);
+      assert.equal(reported.pages.samples, 2);
+      assert.equal(reported.pages.fcp, 510);
+      assert.deepEqual(
+        reported.byPage.map(item => [item.app, item.route, item.samples, item.lcp]),
+        [
+          ['demo', '/slow', 1, 5000],
+          ['demo', '/orders/:id', 1, 300]
+        ]
+      );
+      assert.deepEqual(reported.byApp, [{ app: 'demo', samples: 2, ttfb: 70, fcp: 510, lcp: 2650, load: 3210 }]);
+      const point = reported.trend.find(item => item.samples > 0);
+      assert.deepEqual([point.samples, point.lcp, point.calls, point.errors, point.slow], [2, 2650, 3, 1, 1]);
+      assert.ok(reported.trend.some(item => item.samples === 0 && item.lcp === null));
+      assert.equal(reported.previousPages.samples, 0);
+      assert.equal(reported.pages.domReady, 180);
+      assert.equal(reported.pages.load, 3210);
+      assert.deepEqual(
+        reported.resources.size.map(item => [item.route, item.avgBytes]),
+        [['https://cdn.example.com/app.js', 20480]]
+      );
+      assert.equal(reported.resources.slow[0].avgBytes, null);
+      assert.ok(reported.resources.calls.some(item => item.route === 'https://cdn.example.com/app.js'));
+      assert.ok(reported.resources.errors.some(item => item.route === 'https://cdn.example.com/missing.png'));
+
+      const store = app.audit.runtime.store;
+      const { createId } = require('../libs/utils/common');
+      const occurredAt = Date.now();
+      const start = Math.floor(occurredAt / DAY) * DAY;
+      const segment = await store.ensureSegment('api_call', 'n', start, start + DAY);
+      await store.insert('api_call', segment.id, [
+        { id: createId(occurredAt), app: 'demo', env: 'test', occurredAt, receivedAt: occurredAt, direction: 'inbound', method: 'GET', route: '/*', path: '/old', outcome: 'success', statusCode: 200, durationMs: 2, slow: false }
+      ]);
+      assert.equal((await app.api('/api-call/list')).data.pageData.some(item => item.route === '/*'), false);
+      const kept = (await app.api(`/api-call/list?route=${encodeURIComponent('/*')}`)).data.pageData;
+      assert.equal(kept.length, 1);
+      assert.equal(kept[0].path, '/old');
+    });
+
+    it('前端性能明细单独保留，种类超限与未采样会话不进入排行', async () => {
+      await setup();
+      const unsampled = Array.from({ length: 50 }, () => id()).find(value => parseInt(value.slice(0, 8), 16) / 0x100000000 >= 0.5);
+      const sampled = Array.from({ length: 50 }, () => id()).find(value => parseInt(value.slice(0, 8), 16) / 0x100000000 < 0.5);
+      await app.api('/setting/save', { perfSampleRate: 0.5 });
+      const items = Array.from({ length: 3 }, (_, i) => ({ url: `https://cdn.example.com/f${i}.js`, durationMs: 10 }));
+      for (const sessionId of [sampled, unsampled]) {
+        await app.send(
+          [
+            { type: 'perf', name: 'navigation', route: `/p/${sessionId === sampled ? 1 : 2}`, payload: { lcp: 1000, load: 2000 } },
+            { type: 'perf', name: 'resources', payload: { calls: 3, items } }
+          ],
+          { visitorId: id(), sessionId }
+        );
+      }
+      await app.flush();
+      const front = (await app.api('/overview')).data.frontend;
+      assert.equal(front.pages.samples, 1);
+      assert.equal(front.calls, 3);
+      assert.deepEqual((await app.api('/event/list?type=perf')).data.pageData.length, 2);
+      const segments = app.audit.runtime.store.getSegments().filter(s => s.kind === 'event' && !s.droppedAt);
+      assert.deepEqual(segments.map(s => s.category), ['p']);
+      // 8 天前的性能分段已超过 7 天保留期，同一天的事件分段仍保留
+      const store = app.audit.runtime.store;
+      const start = Math.floor(Date.now() / DAY) * DAY - 8 * DAY;
+      const perfSegment = await store.ensureSegment('event', 'p', start, start + DAY);
+      const eventSegment = await store.ensureSegment('event', 'n', start, start + DAY);
+      await app.audit.services.system.cleanup({ force: true });
+      assert.ok(store.getSegments().find(s => s.id === perfSegment.id).droppedAt);
+      assert.ok(!store.getSegments().find(s => s.id === eventSegment.id).droppedAt);
+    });
+
+    it('前端性能明细单独计量容量，超限只淘汰性能分段', async () => {
+      await setup();
+      await app.send([{ type: 'perf', name: 'navigation', payload: { lcp: 900 } }], { visitorId: id(), sessionId: id() });
+      await app.flush();
+      const store = app.audit.runtime.store;
+      const start = Math.floor(Date.now() / DAY) * DAY - 2 * DAY;
+      const perfSegment = await store.ensureSegment('event', 'p', start, start + DAY);
+      const eventSegment = await store.ensureSegment('event', 'n', start, start + DAY);
+      await store.insert('event', perfSegment.id, Array.from({ length: 50 }, (_, i) => ({ id: `p${i}`, occurredAt: start + i, type: 'perf' })));
+      await store.insert('event', eventSegment.id, Array.from({ length: 50 }, (_, i) => ({ id: `n${i}`, occurredAt: start + i, type: 'track' })));
+      const usage = Object.fromEntries((await app.api('/setting/detail')).data.storage.usage.map(item => [item.category, item]));
+      assert.ok(usage.perf.dbBytes > 0);
+      assert.equal(usage.perf.limitBytes, 2048 * 1024 * 1024);
+      app.audit.runtime.config.capacityMB.perf = 0;
+      await app.audit.services.system.cleanup({ force: true });
+      assert.ok(store.getSegments().find(s => s.id === perfSegment.id).droppedAt);
+      assert.ok(!store.getSegments().find(s => s.id === eventSegment.id).droppedAt);
+      assert.ok(app.audit.runtime.health().paused.includes('perf'));
+    });
+
     it('敏感路由不记 body，错误计入统计', async () => {
       await setup({ config: { apiSampleRate: 0 } });
       await app.inject({ method: 'POST', url: '/api/login', payload: { a: 1 } });

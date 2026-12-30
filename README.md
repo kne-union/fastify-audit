@@ -178,7 +178,7 @@ fastify.register(audit, {
 | enabled / clientEnabled | true | true | 采集总开关 / SDK 开关 |
 | bodyEnabled | true | false | body 采集 |
 | logEnabled | true | false | 日志采集 |
-| apiSampleRate / clientSampleRate | 1 | 1 | 成功接口采样率（错误与慢请求始终记录）/ SDK 采样率 |
+| apiSampleRate / clientSampleRate / perfSampleRate | 1 | 1 | 成功接口采样率（错误与慢请求始终记录）/ SDK 采样率 / 前端性能采样率，按会话命中，未命中的性能事件不计数也不存明细 |
 | slowThresholdMs | 3000 | 3000 | 慢请求阈值 |
 | excludeRoutes / countOnlyRoutes / ignoredRoutes / redactKeys | [] | [] | 排除路由 / 只计数路由 / 首页忽略的路由 / 补充脱敏字段 |
 | retentionDays.body | 3 | 1 | 普通 body |
@@ -188,6 +188,7 @@ fastify.register(audit, {
 | retentionDays.apiCall | 7 | 7 | 成功接口摘要 |
 | retentionDays.apiCallKept | 30 | 14 | 延长保留、错误与慢请求摘要 |
 | retentionDays.event | 30 | 14 | 事件明细 |
+| retentionDays.perfEvent | 7 | 3 | 前端性能明细，概览读汇总数据，不受此保留期影响 |
 | retentionDays.action | 180 | 180 | 操作审计 |
 | retentionDays.session / rollup | 90 | 90 | 会话与汇总 |
 | retentionDays.minute | 3 | 2 | 分钟汇总 |
@@ -195,6 +196,7 @@ fastify.register(audit, {
 | capacityMB.body | 5120 | 512 | body 容量 |
 | capacityMB.log | 5120 | 512 | 日志容量 |
 | capacityMB.light | 5120 | 512 | 明细容量 |
+| capacityMB.perf | 2048 | 256 | 前端性能明细容量，超限时淘汰最旧的性能分段，概览汇总不受影响 |
 | capacityMB.rollup | 1024 | 128 | 汇总容量，超限时先淘汰分钟汇总 |
 | capacityMB.sourcemap | 1024 | 1024 | Source Map 容量（对象存储），超限时淘汰最久未用的 |
 
@@ -212,6 +214,8 @@ fastify.register(audit, {
 
 ```javascript
 fastify.get('/internal', { config: { audit: false } }, handler); // 不采集
+
+默认不采集健康检查和接口文档。静态资源，以及 `@fastify/static`、`setNotFoundHandler` 注册的根通配路由 `/*`，按真实路径计入前端资源统计，不写入接口调用和接口性能。接口调用列表和导出默认排除已入库的 `/*` 记录；需要查看历史明细时按 `route=/*` 筛选。
 fastify.post('/orders', {
   config: { audit: { action: 'order.create', targetType: 'order', target: 'body.orderId', body: false } }
 }, handler);
@@ -278,6 +282,7 @@ fastify.post('/orders', {
 | /overview | apiSlow / apiAvgMs | 慢请求数 / 平均耗时（毫秒） |
 | /overview | outcomes / errorTypes | 失败结果与错误类型分布，`[{ name, value }]` |
 | /overview | apis | `errors`、`slow`、`calls` 三种排序的前 10 个接口，`[{ route, calls, errors, slow, avgMs }]`，`route` 含请求方法 |
+| /overview | frontend | 浏览器上报的前端性能：资源 `calls`、`errors`、`slow`、`avgMs`，页面均值 `pages`（`ttfb`、`fp`、`fcp`、`lcp`、`domReady`、`load`），上一周期均值 `previousPages`，按时间分段的 `trend`，按打开耗时从慢到快的应用 `byApp` 与页面 `byPage`，以及按资源地址排序的 `resources`。每天每个应用最多分别统计 1000 种页面与 1000 种资源地址，超出部分只计入总数，不进入排行；汇总写入繁忙、计数项超过 20000 个时，新出现的维度并入 `other`（`errors`、`slow`、`calls`、`size`）。`avgBytes` 为压缩后的平均文件大小，浏览器拿不到大小时为 `null` |
 | /overview | topIssues / activeAlerts / activeAlertCount | 高频 Issue 与正在触发的告警 |
 | /analytics/traffic/detail | parts | 某一构成项的细分，参数 `dimension`、`name`（不传表示无值）及与流量分析相同的时间、应用、环境；`value` 为该项会话数，`sessions` 为全部会话数。各维度可细分的字段见 `/analytics/traffic` 的 `breakdownParts` |
 | /analytics/traffic | breakdown | 会话按 `deviceType`、`browser`、`os`、`language`、`systemLanguage`、`region`、`source` 的分布。`language` 为 `navigator.language`，`systemLanguage` 为浏览器提供的系统语言 |

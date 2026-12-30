@@ -3,6 +3,7 @@ const { decodeCursor, encodeCursor } = require('../core/store');
 const { segmented, fixed } = require('../schema/tables');
 const { parseRange, parseLimit } = require('../utils/query');
 const { HOUR, MINUTE, DAY, clamp, gunzip, int, text, timeOfId, httpError } = require('../utils/common');
+const { CATCH_ALL_ROUTES } = require('../utils/resource');
 
 const { tokenize, LEVELS } = require('../utils/log');
 
@@ -17,6 +18,7 @@ const KINDS = {
 };
 const SESSION_FILTERS = ['app', 'env', 'actorId', 'visitorId', 'sessionId', 'bizId', 'tenantId', 'ip'];
 const STORED = ['saved', 'truncated'];
+// 根通配路由上的历史资源请求不进入接口调用列表；显式按 route 筛选时仍可查看
 
 const required = (value, name) => {
   const result = text(value, 128);
@@ -85,6 +87,7 @@ module.exports = fp(async (fastify, options) => {
       }
       const min = int(query.minDuration);
       if (min !== null) filters.extra.push(['"duration_ms" >= ?', min]);
+      if (!filters.eq.route) filters.extra.push([`"route" NOT IN (${CATCH_ALL_ROUTES.map(() => '?').join(',')})`, ...CATCH_ALL_ROUTES]);
     }
     return filters;
   };
@@ -249,7 +252,10 @@ module.exports = fp(async (fastify, options) => {
       // 匿名接口调用不会生成会话记录，此时不限定时间窗
       const filters = { eq: { sessionId }, cursor: decoded, from: session ? session.startedAt - DAY : null, to: null };
       let rows = [];
-      for (const k of kinds) rows = rows.concat((await store.list(k, filters, size + 1)).map(row => Object.assign({ kind: k }, present(k, row))));
+      for (const k of kinds) {
+        const kindFilters = k === 'api_call' ? Object.assign({}, filters, { extra: [[`"route" NOT IN (${CATCH_ALL_ROUTES.map(() => '?').join(',')})`, ...CATCH_ALL_ROUTES]] }) : filters;
+        rows = rows.concat((await store.list(k, kindFilters, size + 1)).map(row => Object.assign({ kind: k }, present(k, row))));
+      }
       return page(rows.sort(byTimeDesc), size);
     });
 
