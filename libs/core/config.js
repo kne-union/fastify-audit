@@ -2,12 +2,12 @@ const { clamp, num } = require('../utils/common');
 
 const PROFILES = {
   dedicated: {
-    retentionDays: { body: 3, bodyError: 14, log: 7, logError: 30, apiCall: 7, apiCallKept: 30, event: 30, action: 180, session: 90, rollup: 90, minute: 3, issue: 90, alert: 90, sourcemap: 90 },
-    capacityMB: { body: 5120, log: 5120, light: 5120, rollup: 1024, sourcemap: 1024 }
+    retentionDays: { body: 3, bodyError: 14, log: 7, logError: 30, apiCall: 7, apiCallKept: 30, event: 30, perfEvent: 7, action: 180, session: 90, rollup: 90, minute: 3, issue: 90, alert: 90, sourcemap: 90 },
+    capacityMB: { body: 5120, log: 5120, light: 5120, perf: 2048, rollup: 1024, sourcemap: 1024 }
   },
   shared: {
-    retentionDays: { body: 1, bodyError: 1, log: 2, logError: 2, apiCall: 7, apiCallKept: 14, event: 14, action: 180, session: 90, rollup: 90, minute: 2, issue: 90, alert: 90, sourcemap: 90 },
-    capacityMB: { body: 512, log: 512, light: 512, rollup: 128, sourcemap: 1024 }
+    retentionDays: { body: 1, bodyError: 1, log: 2, logError: 2, apiCall: 7, apiCallKept: 14, event: 14, perfEvent: 3, action: 180, session: 90, rollup: 90, minute: 2, issue: 90, alert: 90, sourcemap: 90 },
+    capacityMB: { body: 512, log: 512, light: 512, perf: 256, rollup: 128, sourcemap: 1024 }
   }
 };
 
@@ -15,8 +15,8 @@ PROFILES.remote = PROFILES.dedicated;
 
 // 后台可调高保留期的上限；未单独调整时仍使用上面的默认值
 const CEILINGS = {
-  dedicated: { body: 7, bodyError: 30, log: 14, logError: 60, apiCall: 14, apiCallKept: 60, event: 60, action: 365, session: 180, rollup: 180, minute: 7, issue: 180, alert: 365, sourcemap: 180 },
-  shared: { body: 3, bodyError: 3, log: 7, logError: 7, apiCall: 14, apiCallKept: 30, event: 30, action: 365, session: 180, rollup: 180, minute: 7, issue: 180, alert: 180, sourcemap: 180 }
+  dedicated: { body: 7, bodyError: 30, log: 14, logError: 60, apiCall: 14, apiCallKept: 60, event: 60, perfEvent: 14, action: 365, session: 180, rollup: 180, minute: 7, issue: 180, alert: 365, sourcemap: 180 },
+  shared: { body: 3, bodyError: 3, log: 7, logError: 7, apiCall: 14, apiCallKept: 30, event: 30, perfEvent: 7, action: 365, session: 180, rollup: 180, minute: 7, issue: 180, alert: 180, sourcemap: 180 }
 };
 
 CEILINGS.remote = CEILINGS.dedicated;
@@ -27,7 +27,20 @@ const LISTS = ['excludeRoutes', 'countOnlyRoutes', 'redactKeys', 'ignoredRoutes'
 
 const buildLimits = (mode, overrides = {}, bodyAllowed, logAllowed = bodyAllowed) => {
   const base = Object.assign(
-    { enabled: true, bodyEnabled: bodyAllowed, logEnabled: logAllowed, clientEnabled: true, apiSampleRate: 1, clientSampleRate: 1, slowThresholdMs: 3000, excludeRoutes: [], countOnlyRoutes: [], redactKeys: [], ignoredRoutes: [] },
+    {
+      enabled: true,
+      bodyEnabled: bodyAllowed,
+      logEnabled: logAllowed,
+      clientEnabled: true,
+      apiSampleRate: 1,
+      clientSampleRate: 1,
+      perfSampleRate: 1,
+      slowThresholdMs: 3000,
+      excludeRoutes: [],
+      countOnlyRoutes: [],
+      redactKeys: [],
+      ignoredRoutes: []
+    },
     overrides
   );
   GROUPED.forEach(key => (base[key] = Object.assign({}, PROFILES[mode][key], overrides[key])));
@@ -45,7 +58,7 @@ const sanitize = (limits, input = {}) => {
   BOOLS.forEach(key => {
     if (typeof input[key] === 'boolean') output[key] = limits[key] && input[key];
   });
-  ['apiSampleRate', 'clientSampleRate'].forEach(key => {
+  ['apiSampleRate', 'clientSampleRate', 'perfSampleRate'].forEach(key => {
     const value = num(input[key]);
     if (value !== null) output[key] = clamp(value, 0, limits[key]);
   });

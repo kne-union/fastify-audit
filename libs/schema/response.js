@@ -30,6 +30,7 @@ const stats = extra =>
   obj(Object.assign({ granularity: s, uvDetailLimited: b, trend: arr(obj(numbers(`time pv uv sessions ${extra}`))), topPages: arr(obj({ route: s, pv: n, uv: n })) }, numbers(`from to online pv uv sessions loginUsers ${extra}`)));
 const named = arr(obj({ name: s, value: n }));
 const apiRank = arr(obj(Object.assign({ route: s }, numbers('calls errors slow avgMs'))));
+const resourceRank = arr(obj(Object.assign({ route: s }, numbers('calls errors slow avgMs avgBytes'))));
 const previous = extra => ({ type: ['object', 'null'], properties: numbers(`from to pv uv sessions loginUsers ${extra}`) });
 const API_NUMBERS = 'apiCalls apiErrors errors apiSlow apiAvgMs';
 const part = { type: ['object', 'null'], properties: { headers: any, body: {} } };
@@ -54,6 +55,18 @@ module.exports = {
       outcomes: named,
       errorTypes: named,
       apis: obj({ errors: apiRank, slow: apiRank, calls: apiRank }),
+      frontend: obj({
+        calls: n,
+        errors: n,
+        slow: n,
+        avgMs: n,
+        pages: obj({ samples: n, ttfb: n, fp: n, fcp: n, lcp: n, domReady: n, load: n }),
+        previousPages: { type: ['object', 'null'], properties: numbers('samples ttfb fp fcp lcp domReady load') },
+        trend: arr(obj(numbers('time samples ttfb fp fcp lcp domReady load calls errors slow'))),
+        byApp: arr(obj(Object.assign({ app: s }, numbers('samples ttfb fcp lcp load')))),
+        byPage: arr(obj(Object.assign({ app: s, route: s }, numbers('samples ttfb fcp lcp load')))),
+        resources: obj({ errors: resourceRank, slow: resourceRank, calls: resourceRank, size: resourceRank })
+      }),
       topIssues: arr(obj({ id: s, title: s, errorType: s, count: n, status: s, regression: b, lastSeenAt: n })),
       activeAlerts: arr(obj({ id: s, ruleId: s, title: s, severity: s, firedAt: n, value: n, summary: s })),
       activeAlertCount: n,

@@ -3,13 +3,28 @@ const { scopedId } = require('../core/registry');
 const { shortHash } = require('../core/store');
 const logUtil = require('../utils/log');
 const { FIELDS } = require('../utils/stats');
-const { REQUEST_HEADERS, RESPONSE_HEADERS, normalizeActor } = require('../core/runtime');
+const { REQUEST_HEADERS, RESPONSE_HEADERS, normalizeActor, isResourceRequest } = require('../core/runtime');
 const { parseUserAgent, normalizeIp } = require('../utils/client-info');
 const { DAY, createId, createTraceId, hashRatio, text, int, clamp, httpError, Lru } = require('../utils/common');
 
 const OUTCOMES = ['success', 'biz_error', 'client_error', 'server_error', 'aborted', 'timeout'];
-const METRICS = ['api', 'api_error', 'error', 'pv'];
-const DIM_METRICS = ['pv_route', 'api_route', 'api_route_ms', 'api_route_slow', 'api_route_error', 'api_outcome', 'error_type'];
+const METRICS = ['api', 'api_error', 'error', 'pv', 'res', 'res_error', 'nav', 'nav_ttfb', 'nav_ttfb_n', 'nav_fp', 'nav_fp_n', 'nav_fcp', 'nav_fcp_n', 'nav_lcp', 'nav_lcp_n', 'nav_dom', 'nav_dom_n', 'nav_load', 'nav_load_n'];
+const DIM_METRICS = [
+  'pv_route',
+  'api_route',
+  'api_route_ms',
+  'api_route_slow',
+  'api_route_error',
+  'api_outcome',
+  'error_type',
+  'res_route',
+  'res_route_ms',
+  'res_route_slow',
+  'res_route_error',
+  'res_route_bytes',
+  'res_route_bytes_n',
+  'nav_route'
+].concat(...['ttfb', 'fcp', 'lcp', 'load'].map(key => [`nav_route_${key}`, `nav_route_${key}_n`]));
 const MAX_ITEMS = 2000;
 const STAT_METRICS = ['pv', 'api', 'api_error', 'error', 'dropped', 'error_type', 'event'];
 
@@ -188,7 +203,7 @@ module.exports = fp(async (fastify, options) => {
     counters.forEach(item => {
       const value = isObject(item) && int(item.value);
       if (!value || value < 0 || !(METRICS.includes(item.metric) || DIM_METRICS.includes(item.metric))) return done(false);
-      const n = Math.min(value, item.metric === 'api_route_ms' ? 1e12 : 1e9);
+      const n = Math.min(value, item.metric === 'api_route_ms' || item.metric === 'res_route_ms' || item.metric === 'res_route_bytes' || /^nav_/.test(item.metric) ? 1e12 : 1e9);
       const dim = DIM_METRICS.includes(item.metric) ? text(redactor.redactUrl(text(item.dim, 200) || 'other'), 200) : '';
       const time = timeOf(item.bucket, config.retentionDays.rollup * DAY);
       // 带 minute 标记的采集端单独上报分钟计数
@@ -258,6 +273,10 @@ module.exports = fp(async (fastify, options) => {
         bodyState: item.bodyState === 'dropped' ? 'dropped' : 'skipped',
         bodyReason: text(item.bodyReason, 64) || 'empty'
       });
+      if (direction === 'inbound' && isResourceRequest(route, path)) {
+        if (autoCount) runtime.countResource(Object.assign({}, row, { path: row.path || route }), Object.assign({ time: row.occurredAt }, env));
+        return done(true);
+      }
       if (autoCount && direction === 'inbound') {
         runtime.countCall(row, Object.assign({ time: row.occurredAt }, env));
       } else if (batch.minute !== true) {
@@ -348,12 +367,12 @@ module.exports = fp(async (fastify, options) => {
         ['release', 'lastSeenAt', 'health']
       );
     }
-    const { enabled, bodyEnabled, logEnabled, apiSampleRate, clientEnabled, clientSampleRate, slowThresholdMs, excludeRoutes, countOnlyRoutes, redactKeys } = runtime.config;
+    const { enabled, bodyEnabled, logEnabled, apiSampleRate, clientEnabled, clientSampleRate, perfSampleRate, slowThresholdMs, excludeRoutes, countOnlyRoutes, redactKeys } = runtime.config;
     return {
       app: app.id,
       env: app.env,
       features: runtime.features,
-      config: { enabled, bodyEnabled, logEnabled, apiSampleRate, clientEnabled, clientSampleRate, slowThresholdMs, excludeRoutes, countOnlyRoutes, redactKeys },
+      config: { enabled, bodyEnabled, logEnabled, apiSampleRate, clientEnabled, clientSampleRate, perfSampleRate, slowThresholdMs, excludeRoutes, countOnlyRoutes, redactKeys },
       keepRatio: options.keepRatio,
       bodyRawLimit: options.bodyRawLimit
     };

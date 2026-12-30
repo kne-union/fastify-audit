@@ -6,13 +6,14 @@ const { parseRange, parseLimit } = require('../utils/query');
 const { tokenize } = require('../utils/log');
 const STATS = require('../utils/stats');
 const { MINUTE, HOUR, DAY, createId, text, int, num, clamp, httpError } = require('../utils/common');
+const { isCatchAllDim } = require('../utils/resource');
 
 const STATUSES = ['open', 'resolved', 'ignored'];
 const ISSUE_SORT = { lastSeen: 'lastSeenAt', firstSeen: 'firstSeenAt', count: 'count' };
 const API_SORT = ['calls', 'errors', 'errorRate', 'slow', 'p50', 'p95', 'p99'];
 const SUMS = STATS.FIELDS.map(f => `COALESCE(SUM(${col(f)}), 0) AS "${f}"`).join(', ');
 const EMAIL = /^[^\s@,;<>"]+@[^\s@,;<>"]+\.[^\s@,;<>"]+$/;
-const CATEGORIES = ['body', 'log', 'light', 'rollup', 'sourcemap'];
+const CATEGORIES = ['body', 'log', 'light', 'perf', 'rollup', 'sourcemap'];
 const BREAKDOWN = { release: '"release"', browser: '"browser"', os: '"os"', deviceType: '"device_type"', region: `COALESCE(NULLIF("province", ''), "country")`, route: '"route"' };
 
 const body = input => (input && typeof input === 'object' && !Array.isArray(input) ? input : {});
@@ -246,7 +247,30 @@ module.exports = fp(async (fastify, options) => {
       const comparable = before.from >= Date.now() - (g.minute ? runtime.config.retentionDays.minute * DAY : kept);
       const series = await select(`${g.expr('"bucket"')} AS "t", `, g.start, range.to, ' GROUP BY 1');
       const routes = await select('"dim", ', g.start, range.to, ' GROUP BY "dim" ORDER BY SUM("calls") DESC LIMIT 2000');
-      const previous = comparable ? Object.assign({}, before, finish((await select('', before.from, before.to))[0])) : null;
+      const junk = route ? [] : routes.filter(row => isCatchAllDim(row.dim));
+      const junkSeries = junk.length
+        ? await q(`SELECT ${g.expr('"bucket"')} AS "t", ${SUMS} FROM ${table} WHERE ${filter} AND "dim" IN (${junk.map(() => '?').join(',')}) GROUP BY 1`, [g.start, range.to, ...args, ...junk.map(row => row.dim)])
+        : [];
+      const subtract = (target, source) => {
+        STATS.FIELDS.forEach(field => (target[field] = Math.max(0, (Number(target[field]) || 0) - (Number(source[field]) || 0))));
+        return target;
+      };
+      const junkByTime = new Map(junkSeries.map(row => [Number(row.t), row]));
+      series.forEach(row => {
+        const found = junkByTime.get(Number(row.t));
+        if (found) subtract(row, found);
+      });
+      const previousRow = comparable ? (await select('', before.from, before.to))[0] : null;
+      if (previousRow && junk.length) {
+        const [junkBefore] = await q(`SELECT ${SUMS} FROM ${table} WHERE "grain" = '${g.minute ? 'm' : 'h'}' AND "direction" = '${direction}' AND "bucket" >= ? AND "bucket" < ?${where.sql} AND "dim" IN (${junk.map(() => '?').join(',')})`, [
+          before.from,
+          before.to,
+          ...where.args,
+          ...junk.map(row => row.dim)
+        ]);
+        if (junkBefore) subtract(previousRow, junkBefore);
+      }
+      const previous = comparable ? Object.assign({}, before, finish(previousRow)) : null;
       const appOnly = scopeSql(app);
       const envs = await q(`SELECT DISTINCT "env" FROM ${table} WHERE "grain" = 'h' AND "bucket" >= ? AND "bucket" < ?${appOnly.sql} ORDER BY "env"`, [Math.floor(g.start / HOUR) * HOUR, range.to, ...appOnly.args]);
 
@@ -258,7 +282,10 @@ module.exports = fp(async (fastify, options) => {
         if (points.has(t)) points.set(t, Object.assign({ time: t }, finish(row)));
       });
       const sort = API_SORT.includes(query.sort) ? query.sort : 'calls';
-      const ranked = routes.map(row => Object.assign({ route: row.dim }, finish(row))).sort((a, b) => (b[sort] || 0) - (a[sort] || 0) || b.calls - a.calls);
+      const ranked = routes
+        .filter(row => route || !isCatchAllDim(row.dim))
+        .map(row => Object.assign({ route: row.dim }, finish(row)))
+        .sort((a, b) => (b[sort] || 0) - (a[sort] || 0) || b.calls - a.calls);
       return Object.assign({ from: range.from, to: range.to, granularity: g.granularity }, STATS.summarize(total), {
         previous,
         envs: envs.map(r => r.env).filter(Boolean),

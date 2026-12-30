@@ -33,6 +33,9 @@ module.exports = fp(async (fastify, options) => {
 
   let day = 0;
   let cardinals = {};
+  // 与 @kne/audit-browser 的 isSampled 使用同一算法，SDK 已按配置过滤，服务端兜底
+  const perfSampled = (sessionId, rate) => rate >= 1 || (rate > 0 && parseInt(sessionId.slice(0, 8), 16) / 0x100000000 < rate);
+
   const boundedIn = (scope, group, value, max) => {
     if (!value) return value;
     const key = `${scope}:${group}`;
@@ -211,6 +214,46 @@ module.exports = fp(async (fastify, options) => {
           if (Object.keys(ids).length) payload.debugIds = ids;
         }
         metric = 'error';
+      } else if (event.type === 'perf') {
+        // 性能单独采样，未命中的会话不计数也不存明细；SDK 按配置不上报，这里兜底
+        if (!perfSampled(sessionId, runtime.config.perfSampleRate)) {
+          accepted++;
+          continue;
+        }
+        if (name === 'navigation') {
+          payload = {
+            ttfb: intIn(data.ttfb, 0, 600000),
+            fp: intIn(data.fp, 0, 600000),
+            fcp: intIn(data.fcp, 0, 600000),
+            lcp: intIn(data.lcp, 0, 600000),
+            domReady: intIn(data.domReady, 0, 600000),
+            load: intIn(data.load, 0, 600000)
+          };
+          runtime.countPage(payload, { app, env, route: bounded('navRoute', route, 1000), time: occurredAt });
+        } else if (name === 'resources') {
+          const items = (Array.isArray(data.items) ? data.items : [])
+            .slice(0, 50)
+            .map(item => {
+              if (!isObject(item)) return null;
+              const resourceUrl = url(item.url, 500);
+              if (!resourceUrl) return null;
+              return {
+                url: bounded('resource', text(resourceUrl.split('?')[0], 200), 1000),
+                durationMs: intIn(item.durationMs, 0, 600000) || 0,
+                bytes: intIn(item.bytes, 0, 1e9),
+                failed: item.failed === true
+              };
+            })
+            .filter(Boolean);
+          payload = {
+            calls: intIn(data.calls, 0, 5000) || items.length,
+            errors: intIn(data.errors, 0, 5000) || 0,
+            slow: intIn(data.slow, 0, 5000) || 0,
+            durationMs: intIn(data.durationMs, 0, 1e9) || 0,
+            items
+          };
+          runtime.countClientResources(payload, { app, env, time: occurredAt });
+        }
       } else if (event.type === 'client_api') {
         const method = (str(data.method, 10) || 'GET').toUpperCase();
         const target = apiTemplate(str(data.url, 1024) || '');
@@ -274,7 +317,8 @@ module.exports = fp(async (fastify, options) => {
   const clientConfig = async ({ clientKey, origin } = {}) => {
     const result = Object.assign({ flushInterval: 5000, batchSize: 20, presenceInterval: MINUTE, sessionTimeout: 30 * MINUTE, configInterval: 5 * MINUTE }, options.clientConfig, {
       enabled: !!(runtime.config.enabled && runtime.config.clientEnabled),
-      sampleRate: runtime.config.clientSampleRate
+      sampleRate: runtime.config.clientSampleRate,
+      perfSampleRate: runtime.config.perfSampleRate
     });
     if (registry) {
       try {
